@@ -8,25 +8,74 @@ import * as db from "./database.js";
 import z from "zod";
 import crypto from "crypto";
 import { createHash } from "node:crypto";
-import { isCloudflare, isLocal, parseIp, makeCidrMatcher } from "./iputil.js";
+import { canonicalizeIp, isCloudflare, isLocal, parseIp, makeCidrMatcher } from "./iputil.js";
 import { isProxy } from "./proxyblock.js";
 import { isEvilIsp } from "./evilisp.js";
 import { getPublicRankFlags } from "./rankIcons.js";
+import { CoordinatedFloodGuard } from "./antiFlood.js";
+import {
+BAN_DURATIONS_MS,
+MUTE_DURATION_MS,
+moderationMinimumRunlevel,
+parseModerationRequest,
+} from "./moderation.js";
+import {
+	PowConfig,
+	createPowChallenge,
+	verifyPowProof,
+	verifyPowSolution,
+} from "./pow.js";
 import net from 'net';
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnRestartChild } from "./restart.js";
-import { getAsn, addAsnBan, removeAsnBan } from "./asnbans.js";
+import {
+	loadServerEnv,
+	permanentPromotionAlertUrl,
+	restoredSafetyAlertUrl,
+} from "./env.js";
+import {
+	createSafetyActivationCommandHandlers,
+	restoreSafetyAtStartup,
+	sendPermanentPromotionFailureAlert,
+} from "./restoredSafetyAlert.js";
+import {
+	canBypassOwnerLockdown,
+	canRunServerManagementCommand,
+	createCooldownStorageDiagnosticReporter,
+	createGodmodeCommandHandlers,
+	createLiveCooldownCoordinationHealth,
+	createPermanentPromotionFailureReporter,
+	createServerStatusCommandHandler,
+	dispatchUserCommandHandler,
+	formatCommandLog,
+parseMassDemoteRequest,
+	resolveUserCommandHandler,
+	ResetConfirmationGate,
+	restorePermanentPromotionAlertCooldown,
+	routeRestoredSafetyLogin,
+selectMassDemoteTargets,
+	restoredSafetyStartupMessage,
+	SERVER_MANAGEMENT_COMMANDS,
+	validateUserCommandTable,
+} from "./ownerSafety.js";
 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const joke2Jokes = JSON.parse(readFileSync(path.resolve(__dirname, "..", "client", "src", "joke2.json"), "utf8"));
+const fact2Facts = JSON.parse(readFileSync(path.resolve(__dirname, "..", "client", "src", "fact2.json"), "utf8"));
 
 app.use(express.json());
-const activeChallenges = new Map();
 
 function sha256(str) {
-    return createHash("sha256").update(str).digest("hex");
+    return createHash("sha256").update(String(str ?? ""), "utf8").digest("hex");
+}
+
+function configuredSecretHash(value) {
+    const configured = String(value ?? "").trim();
+    return /^[a-f0-9]{64}$/i.test(configured)
+        ? configured.toLowerCase()
+        : sha256(configured);
 }
 
 async function setCloudflareSecurityLevel(value) {
@@ -44,17 +93,7 @@ async function setCloudflareSecurityLevel(value) {
     });
 }
 
-import { loadServerEnv } from "./env.js";
-
 loadServerEnv(__dirname);
-
-function suspiciousPowUserAgent(headers) {
-    let ua = String(headers["user-agent"] || "").toLowerCase();
-    if (!ua) return false;
-    let isNode = ua.includes("node.js") || ua.includes("nodejs") || /\bnode\b/.test(ua);
-    let familiarBrowser = ua.includes("chrom") || ua.includes("firefox");
-    return isNode && !familiarBrowser;
-}
 
 // Non-browser / automation / scraper user-agent signatures. Real browsers never
 // carry these, so a handshake bearing one (or no UA at all) is treated as a bad
@@ -86,16 +125,6 @@ function isBadBot(headers) {
     });
 }
 
-function powDifficultyFor(headers, level) {
-    let difficulty = level >= 4 ? 4 : level >= 3 ? 3 : 2;
-    if (suspiciousPowUserAgent(headers)) difficulty++;
-    return Math.max(1, Math.min(difficulty, 8));
-}
-
-function powStagesFor(level) {
-    return level >= 4 ? 3 : level >= 3 ? 2 : level >= 2 ? 1 : 0;
-}
-
 
 // Extra trusted reverse proxies, configurable via env (comma-separated CIDRs).
 const isExtraTrustedProxy = makeCidrMatcher(
@@ -113,24 +142,83 @@ let djs = sha256(process.env.DJWORD);
 let popewords = sha256(process.env.GODWORD);
 let developers = sha256(process.env.DEVELOPER);
 let contributors = sha256(process.env.CONTRIBUTOR);
-let radz = sha256(process.env.RADICALGREEN);
+// Normal Owners are granted only through Big Owner promotion. This marker
+// restores that persisted role but is deliberately not accepted by /godmode.
+const ownerRankWord = sha256("bonziworld:persisted-owner:v1");
+let bigOwnerWord = process.env.BIG_OWNER_GODWORD
+	? configuredSecretHash(process.env.BIG_OWNER_GODWORD)
+	: null;
 
 let pendingMedia = new Map(); // msgid -> { type, url, guid, room, user, msgid }
+let maintenanceMode = false;
+let emergencyLockdown = false;
+const resetConfirmations = new ResetConfirmationGate();
+const massDemoteConfirmations = new ResetConfirmationGate();
+const sessionFloodOptions = { maxScore: 24 };
+let tempBans = new Map();
+const mutedIps = new Map();
+const shadowbannedIps = new Map();
+function applySharedFloodAction(ip, result, reason) {
+	if (result.action !== "ban") return;
+	const end = Number(result.blockedUntil);
+	if (!Number.isFinite(end) || end <= Date.now()) return;
+	tempBans.set(ip, { reason, end });
+	console.warn(`[anti-flood] temporarily blocked ${randomizedIp(ip)} after coordinated bursts`);
+	disconnectSocketsByIp(ip, "ban", { reason, end });
+}
+const sessionFloodGuard = new CoordinatedFloodGuard({
+	guardOptions: sessionFloodOptions,
+	coordinate: (ip, events) => db.coordinateFloodEvents("session", ip, events, sessionFloodOptions),
+	onSharedAction: (ip, result) => applySharedFloodAction(ip, result, "Automatic anti-bot flood block"),
+});
 
 function normalizeIp(ip) {
 	if (typeof ip !== "string") return "";
 	let s = ip.trim();
 	if (!s) return "";
-	if (/^::ffff:/i.test(s) && s.includes(".")) {
-		s = s.slice(s.lastIndexOf(":") + 1);
+	return canonicalizeIp(s) || s.toLowerCase();
+}
+
+// Keep real network addresses available to the server's abuse-prevention
+// checks, but expose only a stable pseudonymous identifier to admin views and
+// integrations. This is deliberately not IP spoofing: it does not alter the
+// address used by the operating system or any upstream proxy.
+let _ipMaskKey = null;
+function ipMaskKey() {
+	if (_ipMaskKey) return _ipMaskKey;
+	// Reuse the existing server-session key rather than maintaining a separate
+	// IP-mask password. The domain separator prevents cross-protocol key reuse.
+	const sessionSecret = String(process.env.SESSION_SECRET || "");
+	_ipMaskKey = createHash("sha256")
+		.update(`bonziworld-ip-mask:v1:${sessionSecret}`)
+		.digest();
+	return _ipMaskKey;
+}
+
+function randomizedIp(ip) {
+const normalized = normalizeIp(ip);
+if (!normalized) return "anon:unknown";
+if (process.env.RANDOMIZE_IPS === "false") return normalized;
+const digest = crypto.createHmac("sha256", ipMaskKey()).update(normalized).digest("hex");
+return `anon:${digest.slice(0, 32)}`;
+}
+
+function socketCookie(socket, name) {
+	const header = String(socket?.handshake?.headers?.cookie || "");
+	for (const part of header.split(";")) {
+		const separator = part.indexOf("=");
+		if (separator === -1) continue;
+		const key = part.slice(0, separator).trim();
+		if (key === name) return part.slice(separator + 1).trim();
 	}
-	if (s.includes(".") && !s.includes(":")) {
-		const parts = s.split(".");
-		if (parts.length === 4) {
-			return parts.map((p) => String(Number(p))).join(".");
-		}
-	}
-	return s.toLowerCase();
+	return "";
+}
+
+function hardbanFingerprint(cookie) {
+	if (!cookie) return "";
+	return crypto.createHmac("sha256", ipMaskKey())
+		.update(`hardban:${cookie}`)
+		.digest("hex");
 }
 
 function extractForwardedIp(headers) {
@@ -170,62 +258,51 @@ export function socketIp(socket) {
 	return normalizedPeer;
 }
 
-app.use((req, res, next) => {
-    const level = parseInt(req.query.level) || 1;
+function requestNetworkIp(req) {
+	const peer = normalizeIp(req.socket?.remoteAddress || "");
+	if (process.env.USE_X_REAL_IP !== "false" && isTrustedProxy(peer)) {
+		const forwarded = extractForwardedIp(req.headers);
+		if (forwarded) return forwarded;
+	}
+	return peer;
+}
 
-    req.pow = {
-        difficulty: powDifficultyFor(req.headers, level),
-        stages: powStagesFor(level)
-    };
-
-    next();
+app.get(PowConfig.challengePath, (req, res) => {
+	res.set("Cache-Control", "no-store");
+	res.json(createPowChallenge({
+		headers: req.headers,
+		ip: requestNetworkIp(req),
+		level: req.query.level,
+		secret: process.env.SESSION_SECRET,
+	}));
 });
 
-app.get('/api/challenge', (req, res) => {
-    const seed = crypto.randomBytes(16).toString('hex');
-
-    activeChallenges.set(seed, {
-        difficulty: req.pow.difficulty,
-        stages: req.pow.stages,
-        expiresAt: Date.now() + 60000
-    });
-
-    res.json({
-        difficulty: req.pow.difficulty,
-        stages: req.pow.stages,
-        seed: seed
-    });
-});
-
-app.post('/api/verify', (req, res) => {
-    const { seed, nonce } = req.body;
-    const challenge = activeChallenges.get(seed);
-
-    if (!challenge || challenge.expiresAt < Date.now()) {
-        return res.status(400).json({ error: "Invalid or expired challenge" });
-    }
-
-    const hash = crypto.createHash('sha256').update(seed + nonce).digest('hex');
-    const targetPrefix = '0'.repeat(challenge.difficulty);
-
-    if (!hash.startsWith(targetPrefix)) {
-        return res.status(400).json({ error: "Invalid solution" });
-    }
-
-    activeChallenges.delete(seed);
-    res.json({ success: true });
+app.post(PowConfig.verifyPath, (req, res) => {
+	const proof = verifyPowSolution({
+		seed: req.body?.seed,
+		nonce: req.body?.nonce,
+		challengeToken: req.body?.challengeToken,
+		ip: requestNetworkIp(req),
+		secret: process.env.SESSION_SECRET,
+	});
+	if (!proof) return res.status(400).json({ error: "Invalid or expired proof-of-work challenge" });
+	res.set("Cache-Control", "no-store");
+	res.json({ success: true, proof, expiresInMs: PowConfig.proofTtlMs });
 });
 
 function godwordRunlevel(godword) {
-	    if (godword === janitors) return 1.05;
-	    if (godword === lowerKings) return 2;
-	    if (godword === higherKings) return 3;
-			if (godword === djs) return 1.75;
-	    if (godword === popewords) return 4;
-	    if (godword === contributors) return 5;
-	    if (godword === developers) return 6;
-    const hashed = sha256(godword);
-    if (hashed === process.env.RADICALGREEN) return 7;
+    const hashed = /^[a-f0-9]{64}$/i.test(String(godword))
+        ? String(godword).toLowerCase()
+        : sha256(godword);
+    if (hashed === janitors) return 1.05;
+    if (hashed === lowerKings) return 2;
+    if (hashed === higherKings) return 3;
+    if (hashed === djs) return 1.75;
+    if (hashed === popewords) return 4;
+    if (hashed === contributors) return 5;
+    if (hashed === developers) return 6;
+    if (hashed === ownerRankWord) return 7;
+    if (bigOwnerWord && hashed === bigOwnerWord) return 8;
     return 0;
 }
 
@@ -328,9 +405,24 @@ function antileak(txt) {
 let rooms = new Map();
 
 
-
 export async function beat() {
+	const alertDestination = restoredSafetyAlertUrl();
+	await restoreSafetyAtStartup({
+		loadState: () => db.loadServerSafetyState(),
+		applyState: safetyState => {
+			maintenanceMode = safetyState.maintenance;
+			emergencyLockdown = safetyState.emergencyLockdown;
+		},
+		destination: alertDestination,
+		onRestored: safetyState => {
+			console.warn(restoredSafetyStartupMessage(safetyState));
+			if (process.env.RESTORED_SAFETY_ALERT_URL && !alertDestination) {
+				console.error("[SAFETY] Restored-protection alert destination is invalid; startup will continue.");
+			}
+		},
+	});
 	await loadPersistedBans();
+	await loadModerationSanctions();
 	io.use(floodGuard);
 	io.on('connection', function (socket) {
 		let q = 0;
@@ -393,6 +485,8 @@ class Room {
 			speed: 1,
 			gen: 0
 		};
+        this.spotifyState = { track: "" };
+        this.backgroundImage = "";
 		this.youtubeGen = 0;
 		this.bonziTvIdentTurn = false;
 		this.byoutubeLocked = false;
@@ -450,14 +544,13 @@ function newRoom(rid) {
 }
 
 let poolId = 1;
-let whitelist = ["bonziworld.kr", "file.garden", "imgur.com", "imgflip.com", "uguu.se", "imagebam.com", "pixhost.cc", "ibb.co", "directupload.eu", "tenor.com", "upload.bonziworld.kr", "klipy.com"];
+let whitelist = ["bonziworld.kr", "file.garden", "imgur.com", "imgflip.com", "uguu.se", "imagebam.com", "pixhost.cc", "ibb.co", "directupload.eu", "tenor.com", "upload.bonziworld.kr", "klipy.com", "09f75907-fa2a-4b05-b4c2-47c05bc57fb0-00-f9uz13geq167.kira.replit.dev", "bonziupload.pxxlspace.cv"];
 // Exact host or a real subdomain of a whitelisted domain. Plain endsWith() is
 // unsafe: "evilcatbox.moe" ends with "catbox.moe".
 function hostAllowed(host) {
 	host = String(host).toLowerCase();
 	return whitelist.some((d) => host === d || host.endsWith("." + d));
 }
-
 
 
 function notifyJanitors(item) {
@@ -496,6 +589,10 @@ function staffTargetWarning(actor, target, commandName) {
 		"kick",
 		"nuke",
 		"tempban",
+		"moderate",
+		"mute",
+		"shadowban",
+		"unshadowban",
 		"bless",
 		"debless",
 		"promote",
@@ -507,8 +604,27 @@ function staffTargetWarning(actor, target, commandName) {
 		"nofuckoff",
 		"jannify",
 		"dejannify",
+		"fullydemote",
+"massdemote",
+		"promotecont",
+		"demotecont",
+		"promotedev",
+		"demotedev",
+		"promoteowner",
+		"demoteowner",
+		"forcemessage",
+		"forceannounce",
+		"bforcemessage",
+		"forcecommand",
+		"injecttouser",
+		"volumeedit",
+		"coloredit",
+		"hatedit",
+		"statlock",
+		"hardban",
 		"adddj",
 		"removedj",
+		"jumpscare",
 		"shush",
 		"troll",
 		"bombify"
@@ -548,6 +664,7 @@ function applyRankIcons(user) {
 	const lvl = user.runlevel;
 	const flags = getPublicRankFlags(lvl);
 	user.public.runlevel = flags.runlevel;
+user.public.bigowner = flags.bigowner;
 	user.public.radical = flags.radical;
 	user.public.contributor = flags.contributor;
 	user.public.developer = flags.developer;
@@ -558,6 +675,105 @@ function applyRankIcons(user) {
 	user.public.angel = flags.angel;
 	user.public.dj = flags.dj;
 }
+
+function recordRankAction(actor, action, text, target = null, details = "") {
+	actor.room.emit("ranklog", { text });
+	void db.logAuditEvent({
+		action,
+		actorName: actor.public.name,
+		actorGuid: actor.guid,
+		targetName: target?.public?.name || "",
+		details,
+	}).catch((error) => console.error("audit:", error?.message || error));
+}
+
+function recordGlobalAction(actor, action, text, details = "") {
+	for (const room of rooms.values()) {
+		room.emit("ranklog", { text });
+	}
+	void db.logAuditEvent({
+		action,
+		actorName: actor.public.name,
+		actorGuid: actor.guid,
+		details,
+	}).catch((error) => console.error("audit:", error?.message || error));
+}
+
+function parseControlToggle(input, current) {
+	const value = String(input || "toggle").trim().toLowerCase();
+	if (value === "toggle") return !current;
+	if (["on", "true", "1"].includes(value)) return true;
+	if (["off", "false", "0"].includes(value)) return false;
+	return null;
+}
+
+function escapeHtml(value) {
+	return String(value ?? "")
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;")
+		.replaceAll("'", "&#039;");
+}
+
+const rankPersistenceByCookie = new Map();
+
+function persistGodwordForCookie(cookie, word) {
+	const key = db.normalizeCookieKey(cookie);
+	const previous = rankPersistenceByCookie.get(key) || Promise.resolve();
+	const next = previous
+		.catch(() => {})
+		.then(() => word ? db.setGodword(key, word) : db.deleteGodword(key));
+	rankPersistenceByCookie.set(key, next);
+	void next.finally(() => {
+		if (rankPersistenceByCookie.get(key) === next) {
+			rankPersistenceByCookie.delete(key);
+		}
+	}).catch(() => {});
+	return next;
+}
+
+function persistRankWord(user, word) {
+	return persistGodwordForCookie(user.cookie, word);
+}
+
+const cooldownCoordinationHealth = createLiveCooldownCoordinationHealth({
+	listUsers,
+	loadShared: db.loadSharedCooldownCoordinationHealth,
+	saveShared: db.saveSharedCooldownCoordinationHealth,
+	clearShared: db.clearSharedCooldownCoordinationHealth,
+});
+const reportCooldownStorageFailure = createCooldownStorageDiagnosticReporter({
+	recordFailure: cooldownCoordinationHealth.recordFailure,
+	report(context) {
+		console.error("[cooldown-coordination] Operational cooldown storage failed", context);
+	},
+});
+const restoredPromotionAlertCooldown =
+	await restorePermanentPromotionAlertCooldown({
+		loadCooldown: db.loadSharedPromotionAlertCooldownState,
+		reportDiagnostic: reportCooldownStorageFailure,
+		reportSuccess: cooldownCoordinationHealth.recordSuccess,
+	});
+const reportPermanentPromotionFailure = createPermanentPromotionFailureReporter({
+	initialLastAlertAt: restoredPromotionAlertCooldown?.lastAlertAt,
+	async claimCooldown(state) {
+		const claimed = await db.claimPromotionAlertCooldown(state);
+		await cooldownCoordinationHealth.recordSuccess();
+		return claimed;
+	},
+	reportCooldownDiagnostic: reportCooldownStorageFailure,
+	reportDiagnostic(context) {
+		console.error("[rank-persistence] Permanent promotion storage failed", context);
+	},
+	reportAlert(context) {
+		console.error("[OPERATOR ALERT] Repeated permanent promotion storage failures", context);
+		void sendPermanentPromotionFailureAlert({
+			...context,
+			destination: permanentPromotionAlertUrl(),
+		});
+	},
+});
 
 // Stickers: /sticker <name> shows the image in the speech bubble and makes the
 // bonzi say the matching phrase. The name is validated against this map before
@@ -597,34 +813,31 @@ let stickers = {
 };
 
 let userCommands = {
-	"godmode": function (word) {
-    const hashed = sha256(word);
-    if (hashed !== process.env.RADICALGREEN) return this.notify("Incorrect password");
-		if (godlocks.has(word)) return;
-		let level = godwordRunlevel(word);
-		if (level > 0) {
-			this.runlevel = level;
-			this.runword = word;
-			this.updateAdmin();
-			applyRankIcons(this);
-		}
-	},
-	"pgodmode": async function (word) {
-    const hashed = sha256(word);
-    if (hashed !== process.env.RADICALGREEN) return this.notify("Incorrect password");
-		if (godlocks.has(word)) return;
-		let level = godwordRunlevel(word);
-		if (level > 0) {
-			this.runlevel = level;
-			this.runword = word;
-			this.updateAdmin();
-			applyRankIcons(this);
-			await db.setGodword(this.cookie, word);
-		}
-	},
+	...createGodmodeCommandHandlers({
+		hashWord: sha256,
+		allowedHashes: [bigOwnerWord].filter(Boolean),
+		isLocked: (hashed) => godlocks.has(hashed),
+		runlevelForHash: godwordRunlevel,
+		applyRankIcons,
+		persistRankWord,
+		reportPersistenceFailure: reportPermanentPromotionFailure,
+		getSafetyState: () => ({ maintenance: maintenanceMode, emergencyLockdown }),
+	}),
+	...createSafetyActivationCommandHandlers({
+		getState: () => ({ maintenance: maintenanceMode, emergencyLockdown }),
+		setState(key, value) {
+			if (key === "maintenance") maintenanceMode = value;
+			if (key === "emergencyLockdown") emergencyLockdown = value;
+		},
+		parseToggle: parseControlToggle,
+		persistMode: db.setServerSafetyMode,
+		recordAction: recordGlobalAction,
+		listUsers,
+		destination: restoredSafetyAlertUrl(),
+	}),
 	"logout": async function () {
 		if (this.runword) {
-			await db.deleteGodword(this.cookie);
+			await persistRankWord(this, null);
 			for (const user of listUsers()) {
 				if (user.runword === this.runword) {
 					user.runlevel = 0;
@@ -676,6 +889,13 @@ let userCommands = {
 		});
 	},
 	"f": "fact",
+	"fact2": function () {
+		this.room.emit("fact2", {
+			guid: this.guid,
+			fact: fact2Facts[Math.floor(Math.random() * fact2Facts.length)],
+		});
+	},
+	"f2": "fact2",
 	"gokid": function () {
 		this.room.emit("gokid", {
 			guid: this.guid,
@@ -727,6 +947,71 @@ let userCommands = {
 			vid: vid,
 			msgid: messageId,
 		});
+	},
+	"spotify": function (args, messageId) {
+		let track = String(args || "").trim();
+		let match = track.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([A-Za-z0-9]{22})/i);
+		if (match) track = match[1];
+		track = track.replace(/[^A-Za-z0-9]/g, "");
+		if (track.length !== 22) {
+			this.notify("Please provide a valid Spotify track ID or track URL.");
+			return;
+		}
+		this.room.emit("spotify", {
+			guid: this.guid,
+			track,
+			msgid: messageId,
+		});
+	},
+	"bspotify": function (args) {
+		let track = String(args || "").trim();
+		if (track.toLowerCase() === "none") track = "";
+		if (track) {
+			let match = track.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([A-Za-z0-9]{22})/i);
+			if (match) track = match[1];
+			track = track.replace(/[^A-Za-z0-9]/g, "");
+			if (track.length !== 22) {
+				this.notify("Please provide a valid Spotify track ID, track URL, or none.");
+				return;
+			}
+		}
+		this.room.spotifyState = { track };
+		this.room.emit("bspotify", this.room.spotifyState);
+		this.room.emit("ranklog", {
+			text: track
+				? `${this.public.name} set the background Spotify track.`
+				: `${this.public.name} cleared background Spotify.`,
+		});
+	},
+	"bimage": async function (args) {
+		let image = String(args || "").trim();
+		if (image.toLowerCase() === "none") {
+			this.room.backgroundImage = "";
+			this.room.emit("bimage", { url: "" });
+			this.room.emit("ranklog", { text: `${this.public.name} cleared the room background image.` });
+			return;
+		}
+		let url;
+		try { url = new URL(image); } catch {
+			this.notify("Please provide a valid image URL or none.");
+			return;
+		}
+		if (!hostAllowed(url.host)) {
+			this.notify("This image provider is not whitelisted.");
+			return;
+		}
+		if (decodeURIComponent(url.href).toLowerCase().includes("svg")) {
+			this.notify("SVG backgrounds are not allowed.");
+			return;
+		}
+		let reason = await db.getImageBlockReason(url.href);
+		if (reason) {
+			this.notify(`This image has been blacklisted: ${reason}`);
+			return;
+		}
+		this.room.backgroundImage = url.href;
+		this.room.emit("bimage", { url: this.room.backgroundImage });
+		this.room.emit("ranklog", { text: `${this.public.name} changed the room background image.` });
 	},
         "byoutube": function (args) {
 		if (this.runLevel === 2) return;
@@ -919,22 +1204,6 @@ let userCommands = {
 		this.public.tag = "Owner";
 		this.room.updateUser(this);
 	},
-	"nothingleft": function () {
-		this.public.color = "nothingleft";
-		this.room.updateUser(this);
-	},
-	"radicalblue": function () {
-		this.public.color = "radicalblue";
-		this.room.updateUser(this);
-	},
-	"radicalpink": function () {
-		this.public.color = "radicalpink";
-		this.room.updateUser(this);
-	},
-	"applecat": function () {
-		this.public.color = "applecat";
-		this.room.updateUser(this);
-	},
 	"radicalleft": function () {
 		this.public.color = "radicalleft";
 		this.room.updateUser(this);
@@ -975,18 +1244,18 @@ let userCommands = {
 		this.room.updateUser(this);
 	},
 	"acid": function () {
-		// this.room.acid = true;
-		this.socket.emit("acid", { guid: this.guid });
+		this.room.acid = true;
+		this.room.emit("acid", { guid: this.guid });
 	},
 	"unacid": function () {
-		// this.room.acid = false;
-		this.socket.emit("unacid", { guid: this.guid });
+		this.room.acid = false;
+		this.room.emit("unacid", { guid: this.guid });
 	},
 	"terminal": function () {
-		this.socket.emit("terminal", { guid: this.guid });
+		this.room.emit("terminal", { guid: this.guid });
 	},
 	"unterminal": function () {
-		this.socket.emit("unterminal", { guid: this.guid });
+		this.room.emit("unterminal", { guid: this.guid });
 	},
 	// Pope-only. Drag every user in every OTHER room into the room you're in.
 	"banish": function () {
@@ -1024,6 +1293,8 @@ let userCommands = {
 			if (dest.youtubeState.vid || dest.youtubeState.list || dest.youtubeState.video) {
 				u.socket.emit("byoutube", { ...dest.youtubeState, now: Date.now() });
 			}
+u.socket.emit("bspotify", dest.spotifyState);
+u.socket.emit("bimage", { url: dest.backgroundImage });
 		}
 		this.notify(`Banished ${movers.length} user${movers.length !== 1 ? "s" : ""} to ${dest.id}.`);
 	},
@@ -1210,14 +1481,18 @@ let userCommands = {
     if (!user) return;
     let warning = staffTargetWarning(this, user, "jannify");
     if (warning) return this.notify(warning);
-    if (user.runlevel >= 1.05) return;
+    if (user.runlevel !== 0 && user.runlevel !== 1) {
+        return this.notify("Only regular or Blessed users can become Janitors.");
+    }
     user.runlevel = 1.05;
+    user.runword = janitors;
     user.public.tag = "Janitor";
     applyRankIcons(user); // set broom + runlevel now, not just on reconnect
     user.room.updateUser(user);
-    await db.setGodword(user.cookie, janitors);
+    await persistRankWord(user, janitors);
     user.socket.emit("janitor");
     user.socket.emit("janitor_first");   // <-- first-time only
+    recordRankAction(this, "jannify", `${this.public.name} jannifies ${user.public.name}.`, user);
 },
 	"adddj": async function(id) {
     let user = findUser(id);
@@ -1225,10 +1500,11 @@ let userCommands = {
     let warning = staffTargetWarning(this, user, "adddj");
     if (warning) return this.notify(warning);
     user.runlevel = 1.75;
+    user.runword = djs;
     user.public.tag = "DJ";
 	 applyRankIcons(user);
     user.room.updateUser(user);
-    await db.setGodword(user.cookie, djs);
+    await persistRankWord(user, djs);
     user.socket.emit("dj");
     user.socket.emit("dj_first");   // <-- first-time only
 },
@@ -1237,12 +1513,13 @@ let userCommands = {
     if (!user) return;
     let warning = staffTargetWarning(this, user, "removedj");
     if (warning) return this.notify(warning);
-    if (user.runlevel !== 4.03) return;
+    if (user.runlevel !== 1.75) return;
     user.runlevel = user.room.id === "default" ? 0 : 1;
     user.public.tag = "";
 	 applyRankIcons(user);
     user.room.updateUser(user);
-    await db.deleteGodword(user.cookie);  // remove from DB
+    user.runword = null;
+    await persistRankWord(user, null);
     user.socket.emit("xss", { guid: user.guid, text: `Your DJ status has been removed.<br><small>Only you can see this.</small>` });
 },
 "dejannify": async function(id) {
@@ -1255,8 +1532,10 @@ let userCommands = {
     user.public.tag = "";
     applyRankIcons(user); // clear the broom + update runlevel right away
     user.room.updateUser(user);
-    await db.deleteGodword(user.cookie);  // remove from DB
+    user.runword = null;
+    await persistRankWord(user, null);
     user.socket.emit("xss", { guid: user.guid, text: `Your Janitor status has been removed.<br><small>Only you can see this.</small>` });
+    recordRankAction(this, "dejannify", `${this.public.name} dejannifies ${user.public.name}.`, user);
 },
 	"japprove": async function(id) {
     let item = pendingMedia.get(id);
@@ -1305,11 +1584,11 @@ let userCommands = {
 		if (user.runlevel === 7) return this.socket.emit("forcetalk", { guid: this.guid, text: "HEY GUYS LOOK AT ME I TRIED TO BAN THE OWNER OF THIS SITE LMAO" });
 		let warning = staffTargetWarning(this, user, "ban");
 		if (warning) return this.notify(warning);
-		let ip = normalizeIp(user.getIp());
-		bans.add(ip);
+let ip = normalizeIp(user.getNetworkIp());
+		bans.set(ip, reason);
 		await db.saveBan(ip, reason);
 		for (const target of listUsers()) {
-			if (normalizeIp(target.getIp()) === ip) {
+if (normalizeIp(target.getNetworkIp()) === ip) {
 				target.socket.emit("ban", { reason });
 				target.disconnect();
 			}
@@ -1328,83 +1607,64 @@ let userCommands = {
 		await db.removeBan(ip);
 		this.notify(`Unbanned ${ip}.`);
 	},
-"asnban": async function (text) {
-    let [target, ...reasonArr] = text.split(" ");
-    if (!target) return this.notify("Please specify a user ID, username, or ASN.");
+	"hardban": async function (text) {
+		let [id, ...reasonParts] = String(text || "").trim().split(/\s+/);
+		if (!id) return this.notify("Please specify a user ID.");
+		let user = findUser(id);
+		if (!user) return this.notify("That user is not here.");
+		if (user === this) return this.notify("You cannot hardban yourself.");
+		let warning = staffTargetWarning(this, user, "hardban");
+		if (warning) return this.notify(warning);
 
-    let reason = reasonArr.join(" ").trim() || "ASN Ban";
-    let asn = null;
-    let targetName = null;
+		const ip = normalizeIp(user.getNetworkIp());
+		const fingerprint = hardbanFingerprint(user.cookie);
+		if (!ip || !fingerprint) return this.notify("Could not identify that user's connection.");
+		const reason = reasonParts.join(" ") || "Hard ban";
 
-    let user = findUser(target);
-
-    if (user) {
-        if (user.runlevel === 7) {
-            return this.socket.emit("forcetalk", { 
-                guid: this.guid, 
-                text: "HEY GUYS LOOK AT ME I TRIED TO BAN THE OWNER OF THIS SITE LMAO" 
-            });
-        }
-
-        let warning = staffTargetWarning(this, user, "asnban");
-        if (warning) return this.notify(warning);
-
-        try {
-            let ip = normalizeIp(user.getIp());
-            asn = await getAsnCached(ip);
-        } catch (err) {
-            return this.notify("Error resolving ASN for this user.");
-        }
-
-        if (!asn) return this.notify("Could not resolve ASN for this user.");
-        targetName = user.public.name;
-    } else {
-        asn = target.toUpperCase();
-        if (!asn.startsWith("AS")) {
-            asn = "AS" + asn;
-        }
-
-        if (!/^AS\d+$/i.test(asn)) {
-            return this.notify("Invalid ASN format. Expected format: AS12345 or 12345.");
-        }
-
-        targetName = asn;
-    }
-
-    try {
-        await addAsnBan(asn, reason);
-    } catch (err) {
-        return this.notify("Failed to add ASN ban.");
-    }
-
-    const users = listUsers();
-    await Promise.all(
-        users.map(async (targetUser) => {
-            try {
-                let targetIp = normalizeIp(targetUser.getIp());
-                let targetAsn = await getAsnCached(targetIp);
-                
-                if (targetAsn === asn) {
-                    targetUser.socket.emit("ban", { reason });
-                    targetUser.disconnect();
-                }
-            } catch (e) {
-            }
-        })
-    );
-
-    this.room.emit("ranklog", { text: `${this.public.name} ASN banned ${targetName} (${asn}).` });
-},
-	"unasnban": async function (asn) {
-		asn = (asn || "").trim();
-		if (!asn) return this.notify("Please specify an ASN to unban.");
-		let formattedAsn = asn.toUpperCase();
-		if (!formattedAsn.startsWith("AS")) {
-			formattedAsn = "AS" + formattedAsn;
+		await db.saveHardBan(ip, fingerprint, reason);
+		for (const targetUser of listUsers()) {
+			const sameIp = normalizeIp(targetUser.getNetworkIp()) === ip;
+			const sameFingerprint = hardbanFingerprint(targetUser.cookie) === fingerprint;
+			if (sameIp || sameFingerprint) {
+				targetUser.socket.emit("ban", { reason });
+				targetUser.disconnect();
+			}
 		}
-		await removeAsnBan(formattedAsn);
-		this.notify(`Unbanned ASN ${formattedAsn}.`);
-		this.room.emit("ranklog", { text: `${this.public.name} ASN unbans ${formattedAsn}.` });
+		this.room.emit("ranklog", { text: `${this.public.name} hardbans ${user.public.name}.` });
+	},
+	"unhardban": async function (target) {
+		target = String(target || "").trim();
+		if (!target) return this.notify("Please specify a user ID, IP address, or fingerprint.");
+
+		const user = findUser(target);
+		const ip = user ? normalizeIp(user.getNetworkIp()) : normalizeIp(target);
+		const fingerprint = user
+			? hardbanFingerprint(user.cookie)
+			: (/^[a-f0-9]{64}$/i.test(target) ? target.toLowerCase() : "");
+		const removed = await db.removeHardBan(ip, fingerprint);
+		if (!removed) return this.notify("No matching hardban was found.");
+		this.notify(`Removed ${removed} matching hardban${removed === 1 ? "" : "s"}.`);
+	},
+	"hardbanlist": async function (arg) {
+		const hardBans = await db.getHardBans();
+		if (hardBans.length === 0) return this.notify("No hardbans.");
+
+		const bansPerPage = 10;
+		const totalPages = Math.ceil(hardBans.length / bansPerPage);
+		const page = Math.max(1, Math.min(Number.parseInt(arg, 10) || 1, totalPages));
+		const startIndex = (page - 1) * bansPerPage;
+		const rows = hardBans.slice(startIndex, startIndex + bansPerPage);
+		const entries = rows.map((ban, index) => {
+			const created = ban.created_at
+				? ` | added ${new Date(ban.created_at).toLocaleString()}`
+				: "";
+			return `${startIndex + index + 1}. ${ban.ip} | ${ban.fingerprint} | ${ban.reason}${created}\n/unhardban ${ban.ip}`;
+		});
+
+		let message = `Hardbans [Page ${page}/${totalPages}]:\n${entries.join("\n\n")}`;
+		if (page < totalPages) message += `\n\nUse /hardbanlist ${page + 1} for next page`;
+		if (page > 1) message += `\n\nUse /hardbanlist ${page - 1} for previous page`;
+		this.socket.emit("banlistAlert", message);
 	},
 	"kick": function (text) {
 		let [id, ...reasonArr] = text.split(" ");
@@ -1418,16 +1678,100 @@ let userCommands = {
 		user.disconnect();
 		this.room.emit("ranklog", { text: `${this.public.name} kicks ${user.public.name}.` });
 	},
+	"moderate": async function (input) {
+		const request = parseModerationRequest(input);
+		if (!request) return this.notify("Invalid moderation action or duration.");
+		const minimum = moderationMinimumRunlevel(request.action, request.duration);
+		if (this.runlevel < minimum) {
+			this.socket.emit("commandFail", { reason: "runlevel" });
+			return;
+		}
+		const user = findUser(request.target);
+		if (!user) return this.notify("That user is not here.");
+		if (user === this) return this.notify("You cannot moderate yourself.");
+		const warning = staffTargetWarning(this, user, request.action);
+		if (warning) return this.notify(warning);
+		const ip = normalizeIp(user.getNetworkIp());
+		if (!ip) return this.notify("Could not identify that user's connection.");
+		const reason = request.reason || `${request.action} by moderator`;
+
+		if (request.action === "kick") {
+			user.socket.emit("kick", { reason });
+			user.disconnect();
+			recordRankAction(this, "kick", `${this.public.name} kicks ${user.public.name}.`, user);
+			return;
+		}
+		if (request.action === "ban") {
+			const duration = BAN_DURATIONS_MS[request.duration];
+			const end = duration === null ? null : Date.now() + duration;
+			if (end === null) bans.set(ip, reason);
+			else {
+				tempBans.set(ip, { reason, end });
+				scheduleTimedBanExpiry(ip, end);
+			}
+			await db.saveBan(ip, reason, end);
+			for (const target of listUsers()) {
+				if (normalizeIp(target.getNetworkIp()) !== ip) continue;
+				target.socket.emit("ban", { reason, ...(end ? { end } : {}) });
+				target.disconnect();
+			}
+			const ids = await db.getMessageIdsFromIp(ip);
+			if (ids.length) this.room.emit("delete", { ids });
+			recordRankAction(
+				this,
+				"ban",
+				`${this.public.name} bans ${user.public.name}${end ? ` for ${request.duration}` : " permanently"}.`,
+				user,
+				`duration=${request.duration}`
+			);
+			return;
+		}
+		if (request.action === "mute") {
+			const end = Date.now() + MUTE_DURATION_MS;
+			const sanction = { reason, end };
+			mutedIps.set(ip, sanction);
+			await db.saveModerationSanction(ip, "mute", reason, end);
+			scheduleSanctionExpiry(mutedIps, ip, "mute", end);
+			for (const target of listUsers()) {
+				if (normalizeIp(target.getNetworkIp()) === ip) {
+					target.notify("You have been muted for 15 minutes.");
+				}
+			}
+			recordRankAction(this, "mute", `${this.public.name} mutes ${user.public.name} for 15 minutes.`, user);
+			return;
+		}
+		if (request.action === "shadowban") {
+			shadowbannedIps.set(ip, { reason, end: null });
+			await db.saveModerationSanction(ip, "shadowban", reason);
+			recordRankAction(this, "shadowban", `${this.public.name} shadowbans ${user.public.name}.`, user);
+			return;
+		}
+		shadowbannedIps.delete(ip);
+		await db.removeModerationSanction(ip, "shadowban");
+		recordRankAction(this, "unshadowban", `${this.public.name} removes ${user.public.name}'s shadowban.`, user);
+	},
+	"mute": async function (text) {
+		const [id, ...reason] = String(text || "").trim().split(/\s+/);
+		return userCommands.moderate.call(this, `mute 15m ${id} ${reason.join(" ")}`);
+	},
+	"shadowban": async function (text) {
+		const [id, ...reason] = String(text || "").trim().split(/\s+/);
+		return userCommands.moderate.call(this, `shadowban none ${id} ${reason.join(" ")}`);
+	},
+	"unshadowban": async function (text) {
+		const [id] = String(text || "").trim().split(/\s+/);
+		return userCommands.moderate.call(this, `unshadowban none ${id}`);
+	},
 	"info": function (id) {
 		let user = findUser(id);
 		if (!user) return;
-		this.notify(user.getIp());
+this.notify(user.getIp());
 	},
 	"hat": async function (input) {
                 if (this.public.statlocked) return;
 		let hatList = input.split(" ");
 		hatList[0] ||= settings.hats[Math.floor(Math.random() * settings.hats.length)];
-		let limit = 1;
+		let limit = 3;
 		let hats = settings.hats;
 		if (this.runlevel >= 1) {
 			limit = 3;
@@ -1583,16 +1927,74 @@ let userCommands = {
 		}
 	},
 	"restart": async function () {
-		try {
-			this.notify("Restarting the server...");
-			await setCloudflareSecurityLevel("under_attack");
-			spawnRestartChild();
-			setTimeout(() => {
-				process.exit(0);
-			}, 1000);
-		} catch (e) {
-			this.notify(String(e));
+		this.notify("Restarting the server without changing Cloudflare...");
+		recordGlobalAction(this, "restart", `${this.public.name} restarts the server.`);
+		spawnRestartChild();
+		setTimeout(() => process.exit(0), 1000);
+	},
+	"serverstatus": createServerStatusCommandHandler({
+		getDatabaseStats: db.getDatabaseStatsWithinDeadline,
+		getCooldownHealth: () => cooldownCoordinationHealth.getSharedStatus(),
+		listUsers,
+		getRoomCount: () => rooms.size,
+		getSafetyState: () => ({
+			maintenance: maintenanceMode,
+			emergencyLockdown,
+		}),
+		escapeHtml,
+	}),
+	"auditcenter": async function (input) {
+		const limit = Math.max(1, Math.min(50, Number(input) || 25));
+		const events = await db.getAuditEventsWithinDeadline(limit);
+		if (!events) {
+			this.socket.emit("alert", {
+				title: "Audit center",
+				text: "Audit history is currently unavailable.",
+			});
+			return;
 		}
+		const lines = events.map(event => {
+			const target = event.target_name ? ` → ${event.target_name}` : "";
+			const detail = event.details ? ` (${event.details})` : "";
+			return `[${event.created_at}] ${event.actor_name}: ${event.action}${target}${detail}`;
+		});
+		this.socket.emit("alert", {
+			title: `Audit center — latest ${events.length}`,
+			text: lines.length ? lines.map(escapeHtml).join("<br>") : "No audit events yet.",
+		});
+	},
+	"databasesnapshot": async function () {
+		try {
+			const snapshotPath = await db.createDatabaseSnapshotWithinDeadline();
+			recordGlobalAction(this, "database_snapshot", `${this.public.name} creates a database snapshot.`, path.basename(snapshotPath));
+			this.notify(`Database snapshot created: ${path.basename(snapshotPath)}`);
+		} catch {
+			this.notify("Database snapshot failed. Please try again later.");
+		}
+	},
+	"resetdatabase": async function (input) {
+		const supplied = String(input || "").trim();
+		const confirmation = resetConfirmations.requestOrConfirm(this.cookie, supplied);
+		if (confirmation.status === "issued") {
+			return this.notify(`Danger: this deletes all application data. A snapshot will be created first. To confirm within 60 seconds, run /resetdatabase ${confirmation.token}`);
+		}
+		if (confirmation.status !== "confirmed") {
+			return this.notify(`Database reset rejected: confirmation token ${confirmation.status}. Run /resetdatabase with no token to start again.`);
+		}
+		const snapshotPath = await db.snapshotAndResetApplicationData();
+		bans.clear();
+		tempBans.clear();
+		godlocks.clear();
+		pendingMedia.clear();
+		await db.logAuditEvent({
+			action: "database_reset",
+			actorName: this.public.name,
+			actorGuid: this.guid,
+			details: `backup=${path.basename(snapshotPath)}`,
+		});
+		this.notify(`Database reset complete. Backup: ${path.basename(snapshotPath)}. Restarting...`);
+		spawnRestartChild();
+		setTimeout(() => process.exit(0), 1200);
 	},
 	"h": "hat",
 
@@ -1653,7 +2055,7 @@ let userCommands = {
 
 		user.runlevel = 2;
 		user.runword = lowerKings;
-		await db.setGodword(user.cookie, lowerKings);
+await persistRankWord(user, lowerKings);
 		applyRankIcons(user);
 		user.room.updateUser(user);
 		user.updateAdmin();
@@ -1672,7 +2074,7 @@ let userCommands = {
 		if (user.runlevel < 2) return this.notify("That user is not a Low King.");
 
 		if (user.runword === lowerKings) {
-			await db.deleteGodword(user.cookie);
+await persistRankWord(user, null);
 			user.runword = null;
 		}
 		user.runlevel = 0;
@@ -1680,6 +2082,7 @@ let userCommands = {
 		user.room.updateUser(user);
 		user.updateAdmin();
 		user.public.tag = "";
+		user.public.color = "purple";
 		user.notify(`You were demoted by ${this.public.name}.`);
 		this.notify(`Demoted ${user.public.name}.`);
 		this.room.emit("ranklog", { text: `${this.public.name} demotes ${user.public.name}.` });
@@ -1688,7 +2091,7 @@ let userCommands = {
 		let user = findUser(id);
 		if (!user) return this.notify("That user is not here.");
 		if (user) {
-			await db.deleteGodword(user.cookie);
+await persistRankWord(user, null);
 			user.runword = null;
 		}
 		user.runlevel = 0;
@@ -1696,9 +2099,56 @@ let userCommands = {
 		user.room.updateUser(user);
 		user.updateAdmin();
 		user.public.tag = "";
-		user.notify(`You were demoted.`);
+		user.socket.emit("xss", { guid: this.guid, text: `You were demoted by ${this.public.name}.<br><small>Only you can see this.</small>` });
 		this.notify(`Demoted ${user.public.name}.`);
+		this.room.emit("ranklog", { text: `${this.public.name} demotes ${user.public.name}.` });
 	},
+"massdemote": async function (input) {
+const request = parseMassDemoteRequest(input);
+if (request.error) return this.notify(request.error);
+
+const targets = selectMassDemoteTargets(listUsers(), this, request);
+if (targets.length === 0) return this.notify("No demotable users matched that selector.");
+
+const selectorKey = request.selector === "all" ? "all" : `regex:${request.pattern}`;
+const targetFingerprint = sha256(targets.map((user) => user.guid).sort().join("\0"));
+const confirmation = massDemoteConfirmations.requestOrConfirm(
+`${this.cookie}:${selectorKey}:${targetFingerprint}`,
+request.token
+);
+if (confirmation.status === "issued") {
+const selector = request.selector === "all" ? "all" : `regex ${request.pattern}`;
+return this.notify(`Mass demote matched ${targets.length} user(s). To confirm within 60 seconds, run /massdemote ${selector} --confirm ${confirmation.token}`);
+}
+if (confirmation.status !== "confirmed") {
+return this.notify("Mass demote rejected: confirmation token is incorrect or expired. Run the command without --confirm to start again.");
+}
+
+let demoted = 0;
+let failed = 0;
+for (const user of targets) {
+try {
+await persistRankWord(user, null);
+} catch (error) {
+failed++;
+console.error("massdemote persistence:", error?.message || error);
+continue;
+}
+user.runword = null;
+user.runlevel = 0;
+user.public.tag = "";
+user.public.color = "purple";
+applyRankIcons(user);
+user.room.updateUser(user);
+user.updateAdmin();
+user.notify(`You were fully demoted by ${this.public.name}.`);
+demoted++;
+}
+
+const summary = `${this.public.name} mass-demotes ${demoted} user(s)${failed ? `; ${failed} persistence failure(s)` : ""}.`;
+recordGlobalAction(this, "massdemote", summary, `selector=${selectorKey};matched=${targets.length};demoted=${demoted};failed=${failed}`);
+this.notify(`Mass demote complete: ${demoted} demoted${failed ? `, ${failed} unchanged because persistence failed` : ""}.`);
+},
 	"promotehighking": async function (id) {
 		let user = findUser(id);
 		if (!user) return this.notify("That user is not here.");
@@ -1709,7 +2159,7 @@ let userCommands = {
 
 		user.runlevel = 3;
 		user.runword = higherKings;
-		await db.setGodword(user.cookie, higherKings);
+await persistRankWord(user, higherKings);
 		applyRankIcons(user);
 		user.room.updateUser(user);
 		user.updateAdmin();
@@ -1723,12 +2173,12 @@ let userCommands = {
 		if (!user) return this.notify("That user is not here.");
 		let warning = staffTargetWarning(this, user, "promotepope");
 		if (warning) return this.notify(warning);
-		if (this.runlevel < 4) return this.notify("Only radical can promote users to Pope.");
+		if (this.runlevel < 7) return this.notify("Only God can promote users to Pope.");
 		if (user.runlevel >= 4) return this.notify("That user is already a Pope or higher.");
 
 		user.runlevel = 4;
 		user.runword = popewords;
-		await db.setGodword(user.cookie, popewords);
+await persistRankWord(user, popewords);
 		applyRankIcons(user);
 		user.room.updateUser(user);
 		user.updateAdmin();
@@ -1742,12 +2192,12 @@ let userCommands = {
 		if (!user) return this.notify("That user is not here.");
 		let warning = staffTargetWarning(this, user, "promotecont");
 		if (warning) return this.notify(warning);
-		if (this.runlevel < 7) return this.notify("Only radical can promote users to Contributor.");
+		if (this.runlevel < 7) return this.notify("Only God can promote users to Contributor.");
 		if (user.runlevel >= 5) return this.notify("That user is already a Contributor or higher.");
 
 		user.runlevel = 5;
 		user.runword = contributors;
-		await db.setGodword(user.cookie, contributors);
+await persistRankWord(user, contributors);
 		applyRankIcons(user);
 		user.room.updateUser(user);
 		user.updateAdmin();
@@ -1761,12 +2211,12 @@ let userCommands = {
 		if (!user) return this.notify("That user is not here.");
 		let warning = staffTargetWarning(this, user, "promotedev");
 		if (warning) return this.notify(warning);
-		if (this.runlevel < 7) return this.notify("Only radical can promote users to Developer.");
+		if (this.runlevel < 7) return this.notify("Only God can promote users to Developer.");
 		if (user.runlevel >= 6) return this.notify("That user is already a Developer or higher.");
 
 		user.runlevel = 6;
 		user.runword = developers;
-		await db.setGodword(user.cookie, developers);
+await persistRankWord(user, developers);
 		applyRankIcons(user);
 		user.room.updateUser(user);
 		user.updateAdmin();
@@ -1774,6 +2224,42 @@ let userCommands = {
 		user.notify(`You were promoted to Developer by ${this.public.name}.`);
 		this.notify(`Promoted ${user.public.name} to Developer.`);
 		this.room.emit("ranklog", { text: `${this.public.name} promotes ${user.public.name} to Developer.` });
+	},
+	"promoteowner": async function (id) {
+		let user = findUser(id);
+		if (!user) return this.notify("That user is not here.");
+		if (user === this) return this.notify("You are already Big Owner.");
+		let warning = staffTargetWarning(this, user, "promoteowner");
+		if (warning) return this.notify(warning);
+		if (user.runlevel >= 7) return this.notify("That user is already an Owner or higher.");
+
+		user.runlevel = 7;
+		user.runword = ownerRankWord;
+		user.public.tag = "Owner";
+		await persistRankWord(user, ownerRankWord);
+		applyRankIcons(user);
+		user.room.updateUser(user);
+		user.updateAdmin();
+		user.notify(`You were promoted to Owner by ${this.public.name}.`);
+		recordRankAction(this, "promoteowner", `${this.public.name} promotes ${user.public.name} to Owner.`, user);
+	},
+	"demoteowner": async function (id) {
+		let user = findUser(id);
+		if (!user) return this.notify("That user is not here.");
+		if (user === this || user.runlevel >= 8) return this.notify("Big Owner cannot be demoted with this command.");
+		let warning = staffTargetWarning(this, user, "demoteowner");
+		if (warning) return this.notify(warning);
+		if (user.runlevel !== 7) return this.notify("That user is not a normal Owner.");
+
+		user.runlevel = 6;
+		user.runword = developers;
+		user.public.tag = "Developer";
+		await persistRankWord(user, developers);
+		applyRankIcons(user);
+		user.room.updateUser(user);
+		user.updateAdmin();
+		user.notify(`You were demoted from Owner to Developer by ${this.public.name}.`);
+		recordRankAction(this, "demoteowner", `${this.public.name} demotes ${user.public.name} from Owner to Developer.`, user);
 	},
 	"demotehighking": async function (id) {
 		let user = findUser(id);
@@ -1785,12 +2271,12 @@ let userCommands = {
 
 		user.runlevel = 2;
 		user.runword = lowerKings;
-		await db.setGodword(user.cookie, lowerKings);
+await persistRankWord(user, lowerKings);
 		applyRankIcons(user);
 		user.room.updateUser(user);
 		user.updateAdmin();
 		user.public.tag = "Low King";
-		user.notify(`You were demoted from High King by ${this.public.name}.`);
+		user.notify(`You were demoted from High King to Low King by ${this.public.name}.`);
 		this.notify(`Demoted ${user.public.name} from High King to Low King.`);
 		this.room.emit("ranklog", { text: `${this.public.name} demotes ${user.public.name} from High King to Low King.` });
 	},
@@ -1799,17 +2285,17 @@ let userCommands = {
 		if (!user) return this.notify("That user is not here.");
 		let warning = staffTargetWarning(this, user, "demotepope");
 		if (warning) return this.notify(warning);
-		if (this.runlevel < 5) return this.notify("Only radical can demote Popes.");
+		if (this.runlevel < 5) return this.notify("Only God can demote Popes.");
 		if (user.runlevel < 4) return this.notify("That user is not a Pope.");
 
 		user.runlevel = 3;
 		user.runword = higherKings;
-		await db.setGodword(user.cookie, higherKings);
+await persistRankWord(user, higherKings);
 		applyRankIcons(user);
 		user.room.updateUser(user);
 		user.updateAdmin();
 		user.public.tag = "High King";
-		user.notify(`You were demoted from Pope by ${this.public.name}.`);
+		user.notify(`You were demoted from Pope to High King by ${this.public.name}.`);
 		this.notify(`Demoted ${user.public.name} from Pope to High King.`);
 		this.room.emit("ranklog", { text: `${this.public.name} demotes ${user.public.name} from Pope to High King.` });
 	},
@@ -1818,17 +2304,17 @@ let userCommands = {
 		if (!user) return this.notify("That user is not here.");
 		let warning = staffTargetWarning(this, user, "demotecont");
 		if (warning) return this.notify(warning);
-		if (this.runlevel < 7) return this.notify("Only radical can demote Contributors.");
+		if (this.runlevel < 7) return this.notify("Only God can demote Contributors.");
 		if (user.runlevel < 5) return this.notify("That user is not a Contributor.");
 
 		user.runlevel = 4;
 		user.runword = popewords;
-		await db.setGodword(user.cookie, popewords);
+await persistRankWord(user, popewords);
 		applyRankIcons(user);
 		user.room.updateUser(user);
 		user.updateAdmin();
 		user.public.tag = "Pope";
-		user.notify(`You were demoted from Contributor by ${this.public.name}.`);
+		user.notify(`You were demoted from Contributor to Pope by ${this.public.name}.`);
 		this.notify(`Demoted ${user.public.name} from Contributor to Pope.`);
 		this.room.emit("ranklog", { text: `${this.public.name} demotes ${user.public.name} from Contributor to Pope.` });
 	},
@@ -1837,22 +2323,22 @@ let userCommands = {
 		if (!user) return this.notify("That user is not here.");
 		let warning = staffTargetWarning(this, user, "demotedev");
 		if (warning) return this.notify(warning);
-		if (this.runlevel < 7) return this.notify("Only radical can demote Developer.");
+		if (this.runlevel < 7) return this.notify("Only God can demote Developer.");
 		if (user.runlevel < 6) return this.notify("That user is not a Developer.");
 
 		user.runlevel = 5;
 		user.runword = contributors;
-		await db.setGodword(user.cookie, contributors);
+await persistRankWord(user, contributors);
 		applyRankIcons(user);
 		user.room.updateUser(user);
 		user.updateAdmin();
 		user.public.tag = "Contributor";
-		user.notify(`You were demoted from Developer by ${this.public.name}.`);
+		user.notify(`You were demoted from Developer to Contributor by ${this.public.name}.`);
 		this.notify(`Demoted ${user.public.name} from Developer to Contributor.`);
 		this.room.emit("ranklog", { text: `${this.public.name} demotes ${user.public.name} from Developer to Contributor.` });
 	},
 	"nofuckoff": function (data) {
-		if (this.runlevel < 3) {
+		if (this.runlevel < 4) {
 			this.socket.emit("alert", "This command requires administrator privileges");
 			return;
 		}
@@ -1878,7 +2364,7 @@ let userCommands = {
 				});
 				setTimeout(function () {
 					target.socket.emit("kick", {
-						reason: "No fuck off",
+						reason: "No fuck off<br><br><audio style='display: none;' src=\"/sfx/brrrrrrt.wav\" autoplay>",
 					});
 					target.disconnect();
 				}, 380);
@@ -1888,7 +2374,7 @@ let userCommands = {
 		}, 1084);
 	},
 	"ipbanlist": async function (arg) {
-		if (this.runlevel < 5) return this.notify("Only radical and his co-owners can view the ban list.");
+		if (this.runlevel < 5) return this.notify("Only God can view the ban list.");
 		try {
 			const bans = await db.getActiveBans();
 			if (bans.length === 0) {
@@ -2053,7 +2539,7 @@ let userCommands = {
 		if (user.runlevel === 7) return this.socket.emit("forcetalk", { guid: this.guid, text: "HEY GUYS LOOK AT ME I TRIED TO BAN THE OWNER OF THIS SITE LMAO" });
 		let warning = staffTargetWarning(this, user, "tempban");
 		if (warning) return this.notify(warning);
-		let ip = normalizeIp(user.getIp());
+let ip = normalizeIp(user.getNetworkIp());
 		let until = Date.now() + duration;
 		tempBans.set(ip, { reason: reason || "Temp banned", end: until });
 		await db.saveBan(ip, reason || "Temp banned", until);
@@ -2061,7 +2547,7 @@ let userCommands = {
 			tempBans.delete(ip);
 		}, duration);
 		for (const target of listUsers()) {
-			if (normalizeIp(target.getIp()) === ip) {
+if (normalizeIp(target.getNetworkIp()) === ip) {
 				target.socket.emit("ban", { reason: reason || "Temp banned", end: until });
 				target.disconnect();
 			}
@@ -2125,6 +2611,14 @@ let userCommands = {
 			user.socket.disconnect();
 		}, 0);
 		this.room.emit("ranklog", { text: `${this.public.name} sends ${user.public.name} to the Kitty Cat Dance video.` });
+	},
+	"jumpscare": function(id) {
+		let user = findUser(id);
+		if (!user) return;
+		let warning = staffTargetWarning(this, user, "jumpscare");
+		if (warning) return this.notify(warning);
+		user.socket.emit("jumpscare");
+		this.room.emit("ranklog", { text: `${this.public.name} jumpscared ${user.public.name}.` });
 	},
 
 	// --- Janitor moderation (runlevel 1.05) ---------------------------------
@@ -2198,7 +2692,7 @@ let userCommands = {
 		let warning = staffTargetWarning(this, user, "forcemessage");
 		if (warning) return this.notify(warning);
 		this.room.emit("talk", { guid: user.guid, text: msge.slice(0, 9999999)});
-		this.room.emit("ranklog", { text: `${this.public.name} force-messages ${user.public.name}.` });
+		recordRankAction(this, "forcemessage", `${this.public.name} force-messages ${user.public.name}.`, user);
 	},
 	"forceannounce": function(args) {
 		let [id, ...a] = args.split(" ");
@@ -2211,31 +2705,37 @@ let userCommands = {
 			title: `Announcement from ${user.public.name}`,
 			text: msge.slice(0, 9999999),
 		});
+		recordRankAction(this, "forceannounce", `${this.public.name} force-announces as ${user.public.name}.`, user);
 	},
 	"bforcemessage": function(args) {
 		let [id, ...a] = args.split(" ");
 		let msge = a.join(" ");
 		let user = findUser(id);
 		if (!user) return;
+		let warning = staffTargetWarning(this, user, "bforcemessage");
+		if (warning) return this.notify(warning);
 		user.socket.emit("forcetalk", { guid: user.guid, text: msge.slice(0, 9999999999)});
+		recordRankAction(this, "bforcemessage", `${this.public.name} sends a believable force message to ${user.public.name}.`, user);
 	},
 	"forcecommand": function(args) {
 		let [id, ...a] = args.split(" ");
 		let msge = a.join(" ");
 		let user = findUser(id);
 		if (!user) return;
-		let warning = staffTargetWarning(this, user, "bforcecommand");
+		let warning = staffTargetWarning(this, user, "forcecommand");
 		if (warning) return this.notify(warning);
 		user.socket.emit("forcecommand", { guid: user.guid, text: msge.slice(0, 99999999999)});
+		recordRankAction(this, "forcecommand", `${this.public.name} forces ${user.public.name} to run a command.`, user);
 	},
 	"injecttouser": function(args) {
 		let [id, ...a] = args.split(" ");
 		let msge = a.join(" ");
 		let user = findUser(id);
 		if (!user) return;
-		let warning = staffTargetWarning(this, user, "bforcecommand");
+		let warning = staffTargetWarning(this, user, "injecttouser");
 		if (warning) return this.notify(warning);
 		user.socket.emit("codeinject", { guid: user.guid, text: msge.slice(0, 99999999999)});
+		recordRankAction(this, "injecttouser", `${this.public.name} injects client code into ${user.public.name}.`, user);
 	},
 	"volumeedit": function(args) {
 		let [id, ...a] = args.split(" ");
@@ -2244,7 +2744,10 @@ let userCommands = {
 		if (!user) return;
 		let warning = staffTargetWarning(this, user, "volumeedit");
 		if (warning) return this.notify(warning);
-		user.socket.emit("volumechanged", { guid: user.guid, text: msge.slice(0, 9999999999)});
+		const volume = Math.max(0, Math.min(2, Number(msge)));
+		if (!Number.isFinite(volume)) return this.notify("Volume must be a number between 0 and 2.");
+		user.socket.emit("volumechanged", { guid: user.guid, text: volume });
+		recordRankAction(this, "volumeedit", `${this.public.name} changes ${user.public.name}'s client volume to ${volume}.`, user, `volume=${volume}`);
 	},
 	"forceasshole": function(args) {
 		let [id, ...a] = args.split(" ");
@@ -2340,14 +2843,8 @@ let userCommands = {
 			rng: Math.random(),
 		});
 	},
-	"forcerickroll": function(args) {
-		let [id, ...a] = args.split(" ");
-		let msge = a.join(" ");
-		let user = findUser(id);
-		if (!user) return;
-		let warning = staffTargetWarning(this, user, "forcerickroll");
-		if (warning) return this.notify(warning);
-		this.room.emit("rickroll", { guid: user.guid, text: msge.slice(0, 9999999)});
+	"forcerickroll": function(_args) {
+		this.notify("Removed.");
 	},
 	"forcepoll": function (args) {
 		let [id, ...a] = args.split(" ");
@@ -2372,6 +2869,7 @@ let userCommands = {
 		if (warning) return this.notify(warning);
 		user.public.color = color;
 		user.room.updateUser(user);
+		recordRankAction(this, "coloredit", `${this.public.name} changes ${user.public.name}'s color.`, user, `color=${color}`);
 	},
 "statlock": function(args) {
 	let user = findUser(args);
@@ -2382,6 +2880,7 @@ let userCommands = {
 
 	user.public.statlocked = !user.public.statlocked;
 	user.room.updateUser(user);
+	recordRankAction(this, "statlock", `${this.public.name} ${user.public.statlocked ? "locks" : "unlocks"} ${user.public.name}'s stats.`, user);
 },
 "hatedit": function(args) {
 	let [id, ...a] = args.split(" ");
@@ -2399,28 +2898,64 @@ let userCommands = {
 	}
 
 	user.room.updateUser(user);
+	recordRankAction(this, "hatedit", `${this.public.name} changes ${user.public.name}'s hats.`, user, `hats=${hats}`);
 },
 	"crosscolor": async function(img) {
-		if (this.runlevel !== 1 && this.runlevel < 4) return;
+		if (this.public.statlocked) return;
+		img = String(img || "").trim();
 		let sheet = false;
 		if (img.startsWith("sheet ")) {
 			sheet = true;
-			img = img.slice(6);
+			img = img.slice(6).trim();
 		}
 		let url;
 		try { url = new URL(img); } catch { return; }
 		let reason = await db.getImageBlockReason(img);
 		if (reason) {
-			this.socket.emit("xss", { guid: this.guid, text: `This image has been blacklisted due to: <i>${reason}</i><br><small>Only you can see this.</small>` });
+			this.notify(`This crosscolor has been blacklisted: ${reason}`);
 			return;
 		}
 		if (!hostAllowed(url.host)) {
-			this.room.emit("talk", { guid: this.guid, text: "This image provider is not whitelisted." });
+			this.notify("This image provider is not whitelisted.");
 			return;
 		}
 		if (decodeURIComponent(img).toLowerCase().includes("svg")) return;
 		this.public.color = `${sheet ? "sheet" : "img"}:${img}`;
 		this.room.updateUser(this);
+	},
+	"crosshat": async function(img) {
+		if (this.public.statlocked) return;
+		img = String(img || "").trim();
+		if (!img) return this.notify("Please provide a crosshat image URL.");
+		let url;
+		try { url = new URL(img); } catch { return this.notify("That crosshat URL is invalid."); }
+		if (!hostAllowed(url.host)) return this.notify("This image provider is not whitelisted.");
+		if (decodeURIComponent(img).toLowerCase().includes("svg")) return this.notify("SVG crosshats are not allowed.");
+		const baseColor = this.public.color.split(" ")[0];
+		const currentHats = this.public.color.split(" ").slice(1).filter(hat => !hat.startsWith("hatimg:"));
+		this.public.color = [baseColor, ...currentHats, `hatimg:${img}`].join(" ");
+		this.room.updateUser(this);
+	},
+	"blacklistcrosscolor": async function(text) {
+		const [img, ...reasonParts] = String(text || "").trim().split(/\s+/);
+		if (!img) return this.notify("Please provide a crosscolor URL.");
+		try { new URL(img); } catch { return this.notify("That crosscolor URL is invalid."); }
+		const reason = reasonParts.join(" ") || "Blacklisted by a moderator";
+		await db.blockImage(img, reason);
+		for (const user of listUsers()) {
+			const baseColor = user.public.color.split(" ")[0];
+			if (baseColor === `img:${img}` || baseColor === `sheet:${img}`) {
+				user.public.color = ["purple", ...user.public.color.split(" ").slice(1)].join(" ");
+				user.room.updateUser(user);
+			}
+		}
+		this.notify("Crosscolor blacklisted.");
+	},
+	"unblacklistcrosscolor": async function(img) {
+		img = String(img || "").trim();
+		if (!img) return this.notify("Please provide a crosscolor URL.");
+		await db.unblockImage(img);
+		this.notify("Crosscolor removed from the blacklist.");
 	},
 	"tag": function(args) {
 		this.public.tag = args;
@@ -2436,7 +2971,7 @@ let userCommands = {
 				tempBans.delete(ip);
 			}, 60000 * 5);
 			for (const user of Object.values(rooms).flatMap(room => room.users)) {
-				if (user.getIp() === ip) {
+if (user.getNetworkIp() === ip) {
 					user.socket.emit("ban", { end: Date.now() + 60000 * 5, reason: "Temp ban for 5 minutes" });
 					user.disconnect();
 				}
@@ -2454,21 +2989,21 @@ let userCommands = {
     // Low kings (2) get 1 hour tempban
     // High kings (3) and above get permban
     if (this.runlevel >= 3) {
-        bans.add(ip);
+        bans.set(ip, "Banned by moderator.");
         for (const user of listUsers()) {
-            if (user.getIp() === ip) {
+if (user.getNetworkIp() === ip) {
                 user.socket.emit("ban", { reason: "Banned by moderator." });
                 user.disconnect();
             }
         }
-        this.notify(`Logbanned that person`);
+        this.notify(`Permbanned that faggot`);
     } else {
         const duration = 60000 * 60;
         const reason = "Temp banned for 1 hour by moderator.";
         tempBans.set(ip, { reason, end: Date.now() + duration });
         setTimeout(() => tempBans.delete(ip), duration);
         for (const user of listUsers()) {
-            if (user.getIp() === ip) {
+if (user.getNetworkIp() === ip) {
                 user.socket.emit("ban", { reason, end: Date.now() + duration });
                 user.disconnect();
             }
@@ -2494,34 +3029,7 @@ let userCommands = {
 		user.public.name = "STUPID TROLL";
 		user.room.updateUser(user);
 		this.room.emit("talk", { guid: user.guid, text: "TROLOLOLOLOOLOLOLOLOLOLOLOLOLOLOLO! I LOVE TROLLING AND FLOODING WAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!" });
-		this.room.emit("ranklog", { text: `${this.public.name} trollifies ${user.public.name}.` });
-	},
-	"kirovify": function (id) {
-		const list = [
-		"purple",
-		"blue",
-		"magenta",
-		"green",
-		"red",
-		"black",
-		"brown",
-		"maroon",
-		"yellow",
-		"cyan",
-		"pink",
-		"gray",
-		"orange",
-		"white"];
-		const randomcolor = list[Math.floor(Math.random() * list.length)];
-		let user = findUser(id);
-		if (!user) return;
-		let warning = staffTargetWarning(this, user, "troll");
-		if (warning) return this.notify(warning);
-		user.public.color = randomcolor
-		user.public.name = "OfficerKirov247";
-		user.room.updateUser(user);
-		this.room.emit("talk", { guid: user.guid, text: "KLASKY CSUPO SKIBIDI GYATT IN 5. 4. 3. 2. 1! GYATT! 0! HAPPY NEW YEAR 2017!" });
-		this.room.emit("ranklog", { text: `${this.public.name} kirovifies ${user.public.name}.` });
+		this.room.emit("ranklog", { text: `${this.public.name} trolls ${user.public.name}.` });
 	},
 	"bombify": function (id) {
 		let user = findUser(id);
@@ -2529,11 +3037,11 @@ let userCommands = {
 		let warning = staffTargetWarning(this, user, "bombify");
 		if (warning) return this.notify(warning);
 		user.public.color = "brown";
-		user.public.tag = "BIG BOOM";
-		user.public.name = "NUKED";
+		user.public.name = "I LOVE BAD PEOPLE";
+		user.public.tag = "BAD PERSON";
 		user.socket.emit("mutede", { guid: user.guid });
 		user.room.updateUser(user);
-		this.room.emit("talk", { guid: user.guid, text: "I JUST DID A BOOM BOOM" });
+		this.room.emit("talk", { guid: user.guid, text: "6 7 MANGO MUSTARD CHICKEN STARS BABY GRONK I AM A BAD PERSON LOLOLOLOLOLOLOLOLOLO!" });
 		this.room.emit("ranklog", { text: `${this.public.name} bombifies ${user.public.name}.` });
 	},
 	"banimg": async function (text) {
@@ -2557,41 +3065,24 @@ let userCommands = {
 			text: text,
 		});
 	},
-	"rickroll": function (text) {
-		let list = [
-			"Free pope",
-			"Free admin",
-			"Download more RAM",
-			"https://bonziworld.eu/ is back!",
-			"Click here to get blessed",
-			"All vault codes"
-		];
-		let selection = list[Math.floor(Math.random() * list.length)];
-		this.room.emit("rickroll", {
-			guid: this.guid,
-			text: text.trim() || selection,
-		});
+	"rickroll": function (_text) {
+		this.notify("Removed.");
 	},
-	"noteroll": function (text) {
-		let list = [
-			"Free pope",
-			"Free admin",
-			"Download more RAM",
-			"https://bonziworld.eu/ is back!",
-			"Click here to get blessed",
-			"All vault codes"
-		];
-		let selection = list[Math.floor(Math.random() * list.length)];
-		this.room.emit("noteroll", {
-			guid: this.guid,
-			text: text.trim() || selection,
-		});
+	"noteroll": function (_text) {
+		this.notify("Removed.");
 	},
 };
 
+validateUserCommandTable(userCommands, {
+	runlevels: settings.runlevel,
+publicCommands: settings.publicCommands,
+	publicAliases: settings.publicCommandAliases,
+	nonCommandRunlevels: settings.nonCommandRunlevels,
+});
+
 function connections(ip) {
 	return listUsers()
-		.filter(user => user.getIp() === ip)
+.filter(user => user.getNetworkIp() === ip)
 		.length;
 }
 
@@ -2643,8 +3134,7 @@ async function ensureTmdbSchema() {
 }
 
 let recentlyJoined = {};
-let bans = new Set();
-let tempBans = new Map();
+let bans = new Map();
 let godlocks = new Set();
 
 const DEFAULT_ROOM = "default";
@@ -2652,7 +3142,7 @@ const DEFAULT_ROOM = "default";
 const VOTEKICK_SECONDS = 30;
 let votekickPolls = new Map();
 
-const HARDBAN_LOG_FINGERPRINT_ACTIONS = new Set(["hardban", "unhardban", "lift", "asnban"]);
+const HARDBAN_LOG_FINGERPRINT_ACTIONS = new Set(["hardban", "unhardban", "lift"]);
 
 function logTmdbBanAction({
   roomId,
@@ -2736,12 +3226,12 @@ function tallyVotekick(pollId) {
 	// Majority of voters say Yes (and at least two people voted).
 	let pass = yes > no && (yes + no) >= 2;
 	if (pass) {
-		let ip = target.getIp();
+let ip = target.getNetworkIp();
 		let reason = "Votekicked by the room. 1 minute cooldown.";
 		let end = Date.now() + 60000;
 		tempBans.set(ip, { reason, end });
 		setTimeout(() => { tempBans.delete(ip); }, 60000);
-		console.log(`[VOTEKICK] ${new Date().toISOString()} ${target.public.name}#${target.guid}@${ip} kicked from [${vp.roomId}] (${yes} yes / ${no} no)`);
+console.log(`[VOTEKICK] ${new Date().toISOString()} ${target.public.name}#${target.guid}@${target.getIp()} kicked from [${vp.roomId}] (${yes} yes / ${no} no)`);
 		room.emit("talk", { guid: target.guid, text: `The poll passed (${yes} yes / ${no} no). Cya in 1.` });
 		disconnectSocketsByIp(ip, "ban", { reason, end });
 		logTmdbBanAction({
@@ -2765,12 +3255,47 @@ async function loadPersistedBans() {
 		const ip = String(row.ip || "").trim();
 		if (!ip) continue;
 		if (row.type === "perm") {
-			bans.add(ip);
+			bans.set(ip, row.reason || "Permanently banned");
 		} else if (row.expires_at && Number(row.expires_at) > Date.now()) {
-			tempBans.set(ip, { reason: row.reason || "Temp banned", end: Number(row.expires_at) });
+			const end = Number(row.expires_at);
+			tempBans.set(ip, { reason: row.reason || "Temp banned", end });
+			scheduleTimedBanExpiry(ip, end);
 		} else {
 			await db.removeBan(ip);
 		}
+	}
+}
+
+function scheduleTimedBanExpiry(ip, end) {
+	const delay = Math.max(0, end - Date.now());
+	setTimeout(async () => {
+		const current = tempBans.get(ip);
+		if (!current || current.end !== end) return;
+		tempBans.delete(ip);
+		await db.removeBanIfExpiry(ip, end).catch(() => {});
+	}, delay).unref?.();
+}
+
+function scheduleSanctionExpiry(map, ip, action, end) {
+	const delay = Math.max(0, end - Date.now());
+	setTimeout(async () => {
+		const current = map.get(ip);
+		if (!current || current.end !== end) return;
+		map.delete(ip);
+		await db.removeModerationSanction(ip, action, end).catch(() => {});
+	}, delay).unref?.();
+}
+
+async function loadModerationSanctions() {
+	const rows = await db.loadModerationSanctions();
+	for (const row of rows) {
+		const ip = normalizeIp(row.ip);
+		if (!ip) continue;
+		const end = row.expires_at == null ? null : Number(row.expires_at);
+		const sanction = { reason: row.reason || `${row.action} by moderator`, end };
+		const map = row.action === "mute" ? mutedIps : shadowbannedIps;
+		map.set(ip, sanction);
+		if (end) scheduleSanctionExpiry(map, ip, row.action, end);
 	}
 }
 
@@ -2806,9 +3331,24 @@ function isCosmicBotHandshake(headers) {
 const MAX_SOCKETS_PER_IP = 4;     // concurrent live sockets allowed per IP
 const HANDSHAKE_WINDOW = 10000;   // sliding window (ms) for the handshake rate
 const HANDSHAKE_MAX = 6;          // handshakes per window before it's a flood
+const connectionFloodOptions = {
+	windowMs: HANDSHAKE_WINDOW,
+	maxScore: HANDSHAKE_MAX,
+	blockDurationsMs: [10_000, 30_000],
+	banAfterStrikes: 3,
+	banMs: 5 * 60_000,
+};
+const connectionFloodStrikes = new CoordinatedFloodGuard({
+	guardOptions: connectionFloodOptions,
+	coordinate: (ip, events) => db.coordinateFloodEvents("connection", ip, events, connectionFloodOptions),
+	onSharedAction: (ip, result) => applySharedFloodAction(ip, result, "Automatic anti-bot block"),
+});
+setInterval(() => {
+	sessionFloodGuard.prune();
+	connectionFloodStrikes.prune();
+}, 60_000).unref();
 
 let liveSockets = new Map();      // ip -> open socket count
-let handshakeHits = new Map();    // ip -> [recent handshake timestamps]
 // Resolve the site host from the handshake. Origin covers the WS upgrade;
 // Referer covers same-origin polling (browsers omit Origin on same-origin GET).
 function handshakeHost(headers) {
@@ -2819,12 +3359,47 @@ function handshakeHost(headers) {
 	return null;
 }
 
+function requestHost(headers) {
+const raw = headers.host;
+if (!raw) return null;
+try {
+return new URL(`http://${raw}`).hostname.toLowerCase();
+} catch {
+return String(raw).split(":")[0].toLowerCase();
+}
+}
+
+function isAllowedHandshakeHost(headers, host) {
+if (!host) return false;
+if (ALLOWED_HOSTS.has(host)) return true;
+// Keep the guard compatible with preview domains and custom deployments
+// without maintaining a hard-coded hostname list. The pass cookie check
+// below still prevents a direct socket client from bypassing page loading.
+return requestHost(headers) === host;
+}
+
 // Count a flood strike against an IP and escalate: a temp ban first, then a
 // hard (in-memory) ban once an IP keeps hammering. Strikes decay after a minute
 // of quiet so a one-off blip doesn't accumulate into a ban.
 
+async function hasPersistentBigOwnerLogin(socket) {
+	const cookie = socketCookie(socket, "token");
+	if (!cookie || !bigOwnerWord) return false;
+	try {
+		const stored = await db.getGodword(db.normalizeCookieKey(cookie));
+		if (!stored) return false;
+		const storedHash = /^[a-f0-9]{64}$/i.test(String(stored))
+			? String(stored).toLowerCase()
+			: sha256(stored);
+		return storedHash === bigOwnerWord;
+	} catch (error) {
+		console.error("owner handshake authentication:", error?.message || error);
+		return false;
+	}
+}
+
 // socket.io handshake middleware. next(err) refuses the connection outright.
-function floodGuard(socket, next) {
+async function floodGuard(socket, next) {
 	let ip = socketIp(socket);
 	let now = Date.now();
 
@@ -2840,7 +3415,7 @@ function floodGuard(socket, next) {
 
 	// 1) Must originate from the site. Cheap first filter for off-site scripts.
 	let host = handshakeHost(socket.handshake.headers);
-	if (!cosmicBot && (!host || !ALLOWED_HOSTS.has(host))) {
+if (!cosmicBot && !isAllowedHandshakeHost(socket.handshake.headers, host)) {
 		return next(new Error("forbidden"));
 	}
 
@@ -2863,17 +3438,42 @@ function floodGuard(socket, next) {
 		return next(new Error("forbidden"));
 	}
 
-	// 3) Per-IP handshake rate limit. Blocks reconnect / spawn floods.
-	let hits = (handshakeHits.get(ip) || []).filter(t => now - t < HANDSHAKE_WINDOW);
-	hits.push(now);
-	handshakeHits.set(ip, hits);
-	if (hits.length > HANDSHAKE_MAX) {
-		return next(new Error("flooding"));
+// 2b) Require a recently solved, signed proof-of-work challenge. Proofs are
+// bound to the real client IP and signed, so every autoscaled server can
+// verify them without process-local challenge state.
+if (!cosmicBot && !isLocal(ip) && !verifyPowProof({
+proof: socket.handshake.query?.pow,
+ip,
+secret: process.env.SESSION_SECRET,
+})) {
+return next(new Error("proof of work required"));
+}
+
+	// Authenticate the sole Big Owner before connection-count controls. Host,
+	// browser, and signed-pass checks still apply, but a reconnect storm or stale
+	// owner tab cannot consume all slots and lock the owner out during lockdown.
+	const ownerBypass = await hasPersistentBigOwnerLogin(socket);
+
+	// 3) Per-IP handshake rate limit. Repeated bursts escalate to a temporary
+	// block, while a single bad reconnect loop receives only a short cooldown.
+	if (!ownerBypass) {
+		const connectionFlood = connectionFloodStrikes.check(ip, 1, now);
+		if (connectionFlood.action === "ban") {
+			tempBans.set(ip, {
+				reason: "Automatic anti-bot block",
+				end: now + connectionFlood.banMs,
+			});
+			console.warn(`[anti-flood] temporarily blocked ${randomizedIp(ip)} after repeated connection bursts`);
+			return next(new Error("temporarily blocked"));
+		}
+		if (connectionFlood.action !== "allow") {
+			return next(new Error("flooding"));
+		}
 	}
 
 	// 4) Per-IP concurrent socket cap. Blocks "for (...) io()" bot spawners.
 	let live = liveSockets.get(ip) || 0;
-	if (live >= MAX_SOCKETS_PER_IP) {
+	if (!ownerBypass && live >= MAX_SOCKETS_PER_IP) {
 		return next(new Error("too many connections"));
 	}
 	liveSockets.set(ip, live + 1);
@@ -2896,22 +3496,12 @@ async function applyAutoJoin(user, auto) {
 	// same gate the live /command dispatcher enforces (with alias resolution).
 	async function run(command, arg) {
 		if (!Object.hasOwn(userCommands, command)) return;
-		let canonical = command;
-		let seen = new Set();
-		while (
-			typeof userCommands[canonical] === "string" &&
-			userCommands[canonical] !== "passthrough" &&
-			!seen.has(canonical)
-		) {
-			seen.add(canonical);
-			canonical = userCommands[canonical];
-		}
-		let level = settings.runlevel[canonical] ?? settings.runlevel[command];
+		const resolved = resolveUserCommandHandler(command, userCommands);
+		if (resolved.error || resolved.passthrough) return;
+		let level = settings.runlevel[resolved.canonical] ?? settings.runlevel[command];
 		if (level === undefined || user.runlevel < level) return;
-		let fn = userCommands[command];
-		while (typeof fn === "string") fn = userCommands[fn];
 		try {
-			await fn.call(user, arg);
+			await resolved.handler.call(user, arg);
 		} catch (e) {}
 	}
 
@@ -2927,7 +3517,6 @@ async function applyAutoJoin(user, auto) {
 	let tag = (auto.tag || "").trim();
 	if (tag) await run("tag", antileak(censor(tag)));
 }
-
 
 
 class User {
@@ -2950,20 +3539,33 @@ class User {
 		this.databaseId = databaseId;
 		this.runword = runword || null;
 		
-		if (bans.has(this.getIp())) {
-			this.socket.emit("banned");
+if (bans.has(this.getNetworkIp())) {
+			this.socket.emit("ban", {
+				reason: bans.get(this.getNetworkIp()) || "Permanently banned",
+			});
 			this.socket.disconnect();
 		}
 		
-		if (tempBans.has(this.getIp())) {
-			let ban = tempBans.get(this.getIp());
+if (tempBans.has(this.getNetworkIp())) {
+let ban = tempBans.get(this.getNetworkIp());
+if (ban.end <= Date.now()) {
+tempBans.delete(this.getNetworkIp());
+} else {
 			this.socket.emit("ban", { reason: ban.reason, end: ban.end });
 			this.socket.disconnect();
+}
 		}
 	}
 
 	static async init(socket) {
 		let ip = socketIp(socket);
+		const fingerprint = hardbanFingerprint(socketCookie(socket, "token"));
+		const hardBan = await db.findHardBan(ip, fingerprint);
+		if (hardBan) {
+			socket.emit("ban", { reason: hardBan.reason || "Hard banned" });
+			socket.disconnect();
+			return;
+		}
 		// Hard-ban traffic from known proxy/hosting "evil ISP" networks
 		// (Timeweb, DataCamp, ...). CIDR list lives in evilisp.txt (hot-reloaded).
 		if (isEvilIsp(ip)) {
@@ -2990,16 +3592,19 @@ class User {
 			return;
 		}
 		if (bans.has(ip)) {
-			socket.emit("banned");
+			socket.emit("ban", {
+				reason: bans.get(ip) || "Permanently banned",
+			});
 			socket.disconnect();
 			return;
 		}
 		let activeTempBan = tempBans.get(ip);
-		if (activeTempBan) {
+		if (activeTempBan && activeTempBan.end > Date.now()) {
 			socket.emit("ban", { reason: activeTempBan.reason, end: activeTempBan.end });
 			socket.disconnect();
 			return;
 		}
+		if (activeTempBan) tempBans.delete(ip);
 
 
 		return new Promise(async (resolve) => {
@@ -3029,7 +3634,11 @@ class User {
 	};
 
 	getIp() {
-		return socketIp(this.socket);
+return randomizedIp(this.getNetworkIp());
+}
+
+getNetworkIp() {
+return socketIp(this.socket);
 	}
 
 	async log(type, data) {
@@ -3039,24 +3648,6 @@ class User {
 
 	static async login(socket, data, restrict = "") {
 		let ip = socketIp(socket);
-		if (connections(ip) >= 3) {
-			socket.emit("loginFail", {
-				reason: "You have too many connections.",
-			});
-			return;
-		}
-		if (recentlyJoined[ip] >= 2) {
-			socket.emit("loginFail", {
-				reason: "You have too many connections.",
-			});
-			return;
-		}
-		recentlyJoined[ip] ??= 0;
-		recentlyJoined[ip]++;
-		setTimeout(() => {
-			recentlyJoined[ip]--;
-		}, 10000);
-
 		let guid = Utils.guidGen();
 
 		if (data.room === "") data.room = "default";
@@ -3072,7 +3663,7 @@ class User {
 		}
 		let room = rooms.get(data.room);
 		
-		let name = censore(data.name || "Anonymous");
+let name = censore(data.name || settings.defaultName);
 		if (name.length > settings.nameLimit) {
 			socket.emit("loginFail", {
 				reason: "Name too long.",
@@ -3088,7 +3679,7 @@ class User {
 			tag: "",
 			typing: "",
 			runlevel: 0,
-			status: "online",
+bigowner: false,
 			radical: false,
 			developer: false,
 			contributor: false,
@@ -3117,24 +3708,62 @@ class User {
 			return;
 		}
 
-		let databaseId = await db.logJoin(ip, data.name, guid, cookie, headers);
 		let godword = await db.getGodword(cookie);
 		let runword = null;
 		
 		if (godword) {
-    let newLevel = godwordRunlevel(godword);
+    const storedHash = /^[a-f0-9]{64}$/i.test(String(godword))
+        ? String(godword).toLowerCase()
+        : sha256(godword);
+    let newLevel = godwordRunlevel(storedHash);
     if (newLevel > runlevel) {
         runlevel = newLevel;
-        runword = godword;
+        runword = storedHash;
         // Restore tag for persistent janitors
-        if (godword === janitors) {
+        if (storedHash === janitors) {
             userPublic.tag = "Janitor";
         }
-        if (godword === lowerKings) {
+        if (storedHash === lowerKings) {
             userPublic.tag = "Low King";
+        }
+        if (storedHash === ownerRankWord) {
+            userPublic.tag = "Owner";
+        }
+        if (bigOwnerWord && storedHash === bigOwnerWord) {
+            userPublic.tag = "Big Owner";
+        }
+        // Upgrade legacy plaintext godwords the first time the account joins.
+        if (storedHash !== godword) {
+            await persistGodwordForCookie(cookie, storedHash);
         }
     }
 }
+
+		const ownerBypass = canBypassOwnerLockdown(runlevel);
+		if (!ownerBypass && connections(ip) >= 3) {
+			socket.emit("loginFail", {
+				reason: "You have too many connections.",
+			});
+			return;
+		}
+		if (!ownerBypass && recentlyJoined[ip] >= 2) {
+			socket.emit("loginFail", {
+				reason: "You have too many connections.",
+			});
+			return;
+		}
+		recentlyJoined[ip] ??= 0;
+		recentlyJoined[ip]++;
+		setTimeout(() => {
+			recentlyJoined[ip]--;
+		}, 10000);
+
+		if (!routeRestoredSafetyLogin(socket, runlevel, {
+			maintenance: maintenanceMode,
+			emergencyLockdown,
+		})) return;
+
+		let databaseId = await db.logJoin(ip, data.name, guid, cookie, headers);
 
 		// Give the rank icon straight away on join (the join animation still
 		// plays). Mirrors applyRankIcons() but runs before the User is built:
@@ -3142,6 +3771,7 @@ class User {
 		// (janitor), plus the exact runlevel for reliable client-side rank checks.
 		const joinFlags = getPublicRankFlags(runlevel);
 		userPublic.runlevel = joinFlags.runlevel;
+userPublic.bigowner = joinFlags.bigowner;
 		userPublic.radical = joinFlags.radical;
 		userPublic.contributor = joinFlags.contributor;
 		userPublic.developer = joinFlags.developer;
@@ -3162,7 +3792,6 @@ class User {
 			restrict,
 			runword,
 		});
-
 		let hats = await db.getUnlockedHats(cookie);
 
 		socket.emit("room", {
@@ -3192,12 +3821,30 @@ class User {
                 if (room.youtubeState.vid || room.youtubeState.list || room.youtubeState.video) {
 	socket.emit("byoutube", { ...room.youtubeState, now: Date.now() });
 }
+socket.emit("bspotify", room.spotifyState);
+socket.emit("bimage", { url: room.backgroundImage });
 
 		user.updateAdmin();
 		// Apply Auto Join presets before the join broadcast so the join
 		// animation already shows the user's chosen look.
 		await applyAutoJoin(user, data.auto);
 		room.join(user);
+
+		socket.use((packet, next) => {
+			const event = String(packet?.[0] || "");
+			const weights = {
+				talk: 3,
+				command: 2,
+				dm: 3,
+				vote: 2,
+				byoutubeended: 1,
+				move: 0.25,
+				typing: 0.1,
+				voiceSettings: 0.25,
+				dmDisabled: 0.25,
+			};
+			if (user.allowFloodEvent(event, weights[event] ?? 1)) next();
+		});
 
 		socket.on("talk", (data) => {
 			let schema = z.object({
@@ -3223,17 +3870,6 @@ class User {
 
 		socket.on("disconnect", () => {
 			user.disconnect();
-		});
-
-		socket.on("vote", (data) => {
-			if (!data) return;
-			if (typeof data !== "object") return;
-			if (typeof data.poll !== "number") return;
-			room.emit("vote", {
-				guid: guid,
-				poll: data.poll,
-				vote: data.vote,
-			});
 		});
 
 		socket.on("byoutubeended", (data) => {
@@ -3319,13 +3955,6 @@ socket.on("voiceSettings", (data) => {
 			room.updateUser(user);
 		});
 
-		socket.on("updateStatus", (status) => {
-    if (status === "online" || status === "afk") {
-        user.public.status = status;
-        room.updateUser(user);
-    }
-});
-
 		socket.on("move", (data) => {
 			let schema = z.object({
 				x: z.number(),
@@ -3350,8 +3979,38 @@ socket.on("voiceSettings", (data) => {
 		return false;
 	}
 
+	allowFloodEvent(kind, weight = 1) {
+		if (this.runlevel >= 8) return true;
+		const adjustedWeight = this.runlevel >= 1 ? Number(weight) * 0.25 : weight;
+		const result = sessionFloodGuard.check(this.getNetworkIp(), adjustedWeight);
+		if (result.action === "allow") return true;
+		if (result.action === "block") {
+			this.notify(`Slow down. Anti-bot protection paused your actions for ${Math.ceil(result.retryAfterMs / 1000)} seconds.`);
+		}
+		if (result.action === "ban") {
+			const end = Date.now() + result.banMs;
+			tempBans.set(this.getNetworkIp(), {
+				reason: "Automatic anti-bot flood block",
+				end,
+			});
+			console.warn(`[anti-flood] temporarily blocked ${this.getIp()} after repeated ${kind} bursts`);
+			this.socket.emit("ban", { reason: "Automatic anti-bot flood block", end });
+			this.disconnect();
+		}
+		return false;
+	}
+
 	async talk(data) {
 		this.lastActive = Date.now();
+		const ip = normalizeIp(this.getNetworkIp());
+		const mute = mutedIps.get(ip);
+		if (mute && mute.end <= Date.now()) {
+			mutedIps.delete(ip);
+			void db.removeModerationSanction(ip, "mute", mute.end).catch(() => {});
+		} else if (mute) {
+			this.notify(`You are muted for ${Math.max(1, Math.ceil((mute.end - Date.now()) / 60_000))} more minute(s).`);
+			return;
+		}
 		if (data.quote) {
 			if (typeof data.quote !== "object") return;
 			if (typeof data.quote.name !== "string") return;
@@ -3389,14 +4048,16 @@ socket.on("voiceSettings", (data) => {
 		let text = censor(data.text);
 		let msgid = await this.log("text", data.text);
 		if (text.length <= settings.charLimit && text.length > 0) {
-			this.room.emit('talk', {
+			const payload = {
 				guid: this.guid,
 				text: text,
 				msgid: msgid,
 				quote: data.quote,
-			});
+			};
+			if (shadowbannedIps.has(ip)) this.socket.emit("talk", payload);
+			else this.room.emit("talk", payload);
 			if(this.room.id === "default") {
-				webhook(this.public.name, text, this.public.color);
+				if (!shadowbannedIps.has(ip)) webhook(this.public.name, text, this.public.color);
 			}
 		}
 	}
@@ -3406,9 +4067,14 @@ socket.on("voiceSettings", (data) => {
 		this.lastActive = Date.now();
 		try {
 			let command = data.command.toLowerCase();
-			let args = censor(data.args);
+			const rawArgs = String(data.args || "");
+			const sensitiveCommand = command === "godmode" || command === "pgodmode";
+			let args = sensitiveCommand ? rawArgs.trim() : censor(rawArgs);
 			if (args.length > 25000) return;
-			let messageId = await this.log("command", `/${command} ${args}`);
+			let messageId = await this.log(
+				"command",
+				formatCommandLog(command, args)
+			);
 			if (this.antispam >= 5) return;
 			this.antispam++;
 			setTimeout(() => {
@@ -3418,18 +4084,12 @@ socket.on("voiceSettings", (data) => {
 			if (!userCommands.hasOwnProperty(command)) return;
 
 			let commandLevel = settings.runlevel[command] || 0;
+			if (SERVER_MANAGEMENT_COMMANDS.has(command) && !canRunServerManagementCommand(this.runlevel, command)) {
+				this.socket.emit("commandFail", { reason: "runlevel" });
+				return;
+			}
 			if (this.runlevel >= commandLevel) {
-				let commandFunc = userCommands[command];
-				if (commandFunc == "passthrough") {
-					this.room.emit(command, {
-						"guid": this.guid,
-					});
-				} else {
-					while (typeof commandFunc == "string") {
-						commandFunc = userCommands[commandFunc];
-					}
-					await commandFunc.call(this, args, messageId);
-				}
+				await dispatchUserCommandHandler(this, command, args, messageId, userCommands);
 			} else {
 				this.socket.emit("commandFail", {
 					reason: "runlevel"
@@ -3471,6 +4131,8 @@ socket.on("voiceSettings", (data) => {
         this.socket.emit("contributor");
     } else if (this.runlevel === 6) {
         this.socket.emit("developer");
+    } else if (this.runlevel === 8) {
+        this.socket.emit("bigowner");
     } else if (this.runlevel >= 7) {
         this.socket.emit("radical");
     }

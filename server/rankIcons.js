@@ -1,6 +1,7 @@
 export function getPublicRankFlags(runlevel) {
   return {
     runlevel,
+    bigowner: runlevel === 8,
     radical: runlevel === 7,
     developer: runlevel === 6,
     contributor: runlevel === 5,
