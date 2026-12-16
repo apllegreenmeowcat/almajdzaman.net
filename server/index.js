@@ -2,8 +2,70 @@ import * as fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
+import os from "node:os";
+import { spawn } from "node:child_process";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const projectDir = path.resolve(__dirname, "..");
+const sourceArchivePath = path.join(os.tmpdir(), `bonziworld-source-${process.pid}.zip`);
+let sourceArchivePromise;
+
+const SOURCE_EXTENSIONS = new Set([
+".css", ".html", ".js", ".json", ".md", ".txt", ".xml",
+]);
+const SOURCE_EXCLUDED_PATHS = new Set([
+"bans.json",
+"client/src/community-edition",
+"server/snapshots",
+]);
+
+function collectSourceFiles(directory, relativeDirectory = "") {
+const files = [];
+for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "build") continue;
+const relativePath = path.join(relativeDirectory, entry.name);
+if (SOURCE_EXCLUDED_PATHS.has(relativePath)) continue;
+const absolutePath = path.join(directory, entry.name);
+if (entry.isDirectory()) {
+files.push(...collectSourceFiles(absolutePath, relativePath));
+continue;
+}
+const isPublicClientAsset = relativePath.startsWith(path.join("client", "src") + path.sep);
+if (isPublicClientAsset || SOURCE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+files.push(relativePath);
+}
+}
+return files;
+}
+
+function ensureSourceArchive() {
+if (sourceArchivePromise) return sourceArchivePromise;
+sourceArchivePromise = new Promise((resolve, reject) => {
+const files = collectSourceFiles(projectDir).sort();
+// `zip` updates an existing archive without removing entries that are no
+// longer in the source list. Always begin with a clean file so a reused PID or
+// hot restart cannot leave hundreds of stale files in the download.
+fs.rmSync(sourceArchivePath, { force: true });
+const zip = spawn("zip", ["-q", sourceArchivePath, "-@"], {
+cwd: projectDir,
+stdio: ["pipe", "ignore", "pipe"],
+});
+let errorOutput = "";
+zip.stderr.on("data", chunk => {
+errorOutput += chunk.toString().slice(0, 1000);
+});
+zip.on("error", reject);
+zip.on("close", code => {
+if (code === 0) resolve(sourceArchivePath);
+else reject(new Error(`Source archive creation failed (${code}): ${errorOutput}`));
+});
+zip.stdin.end(files.join("\n"));
+}).catch(error => {
+sourceArchivePromise = undefined;
+throw error;
+});
+return sourceArchivePromise;
+}
 import express from "express";
 import sharp from "sharp";
 import { cookieParser, signPass } from "./utils.js";
@@ -44,7 +106,21 @@ app.use((req, res, next) => {
 	next();
 });
 
-app.use(express.static('../build/www'));
+app.get("/source-code.zip", async (_req, res) => {
+try {
+const archivePath = await ensureSourceArchive();
+res.setHeader("Cache-Control", "no-store");
+res.download(archivePath, "bonziworld-1.8.5-source.zip");
+} catch (error) {
+console.error("Unable to create source archive:", error);
+res.status(500).type("text/plain").send("The source archive could not be created.");
+}
+});
+
+// Resolve static directories from this file instead of the process working
+// directory. This keeps the page and Socket.IO client assets available whether
+// the server is started from `server/` or from the project root.
+app.use(express.static(path.resolve(__dirname, "../build/www")));
 
 app.get("/discord_pfp/:layers", async (req, res) => {
 	try {
@@ -92,7 +168,7 @@ app.use((_req, res, next) => {
 	next();
 });
 
-app.use(express.static("../client/src"));
+app.use(express.static(path.resolve(__dirname, "../client/src")));
 
 await beat();
 
