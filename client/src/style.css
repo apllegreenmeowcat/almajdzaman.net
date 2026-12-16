@@ -423,6 +423,7 @@ input[type="text"] {
     width: 197px;
     position: absolute;
     border-radius: 8px;
+    transition: opacity 0.2s ease;
 }
 
 .bubble_cont {
@@ -434,6 +435,138 @@ input[type="text"] {
     word-break: break-word;
     overflow-x: hidden;
     overflow-y: auto;
+}
+
+.userspotify {
+    display: block;
+    width: 100%;
+    height: 152px;
+    border: 0;
+    border-radius: 8px;
+}
+
+.bubble.bubble-spotify {
+    width: min(352px, calc(100vw - 24px));
+}
+
+.bubble.bubble-spotify .bubble_cont {
+    max-height: 180px;
+}
+
+#background_spotify {
+    position: fixed;
+    right: 10px;
+    bottom: 42px;
+    width: min(352px, calc(100vw - 20px));
+    height: 152px;
+    border: 0;
+    border-radius: 12px;
+    box-shadow: 0 5px 18px #0008;
+    z-index: 9997;
+}
+
+#moderation_panel_overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 10020;
+    display: grid;
+    place-items: center;
+    padding: 16px;
+    background: #0009;
+}
+
+#moderation_panel {
+    position: relative;
+    width: min(340px, calc(100vw - 32px));
+    filter: drop-shadow(2px 4px 10px rgba(0,0,0,0.5));
+}
+
+.moderation_content {
+    background: #ece9d8;
+    width: 100%;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    border: 1px solid #fff;
+    border-right-color: #aca899;
+    border-bottom-color: #aca899;
+    color: #000;
+    font: 11px/1.2 Tahoma, sans-serif;
+    box-sizing: border-box;
+}
+
+.mod_target_info {
+    font-size: 12px;
+}
+
+.moderation_content fieldset {
+    border: 1px solid #d5d5df;
+    border-radius: 4px;
+    padding: 10px;
+    margin: 0;
+    background: transparent;
+}
+
+.moderation_content legend {
+    color: #0033cc;
+    padding: 0 4px;
+    font-size: 11px;
+}
+
+.mod_field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.mod_field:last-child {
+    margin-bottom: 0;
+}
+
+.mod_field label {
+    width: 60px;
+    font-size: 11px;
+    text-align: right;
+}
+
+.mod_field input,
+.mod_field select {
+    flex: 1;
+    position: static;
+    font-size: 12px;
+    border: 1px solid #7f9db9;
+    border-radius: 2px;
+    padding: 2px 4px;
+    box-shadow: none;
+    height: 22px;
+    color: #000;
+    background: #fff;
+    min-width: 0;
+}
+
+.moderation_actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.window_button.mod_action_btn {
+    margin: 0;
+    width: 100%;
+    height: 26px;
+    font-weight: bold;
+}
+
+.window_button.mod_action_btn.confirming {
+    background: linear-gradient(180deg, #ffefef 0%, #ffbbbb 100%);
+    border-color: #aa0000;
+    color: #770000;
+}
+
+.window_button.mod_action_btn.confirming:active {
+    background: linear-gradient(180deg, #ffaaaa 0%, #ffcccc 100%);
 }
 
 .bubble::after {
@@ -632,12 +765,26 @@ body.vaporwave #chat_send:active {
     background-position: 0 -56px;
 }
 
-#content {
-    background-color: #452066;
-    background-image: url("img/desktop/logo.png"), url("img/desktop/bg.png");
-    background-position: top right, center;
-    background-repeat: no-repeat;
-}
+    #content {
+        background-color: #452066;
+        background-image: url("img/desktop/logo.png"), url("img/desktop/bg.png"), linear-gradient(135deg, #30022c, #800040, #30022c);
+        background-position: top right, center;
+        background-repeat: no-repeat;
+        background-size: auto, auto, 200% 200%;
+        animation: moveGradient 6s ease infinite;
+    }
+
+    @keyframes moveGradient {
+        0% {
+            background-position: top right, center, 0% 50%;
+        }
+        50% {
+            background-position: top right, center, 100% 50%;
+        }
+        100% {
+            background-position: top right, center, 0% 50%;
+        }
+    }
 
 #chat_bar {
     position: absolute;
@@ -866,6 +1013,30 @@ body.vaporwave #chat_send:active {
     font-size: 16px;
     text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.5);
 }
+
+#login_source_download {
+    color: #fff;
+    position: absolute;
+    left: 16px;
+    bottom: 16px;
+    font-size: 14px;
+    text-decoration: underline;
+    text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.5);
+}
+
+#login_source_download:hover,
+#login_source_download:focus-visible {
+    color: #ffff8a;
+}
+
+bw-red { color: #ff0000; }
+bw-blue { color: #0000ff; }
+bw-green { color: #00ff00; }
+bw-yellow { color: #ffff00; }
+bw-pink { color: #ff00ff; }
+bw-cyan { color: #00ffff; }
+bw-orange { color: #ff7700; }
+bw-purple { color: #7700ff; }
 
 /* css spec blunder */
 [hidden] {
@@ -1763,7 +1934,6 @@ horror-fx {
 .glow { background-image: url("./img/bonzi/glow.webp"); }
 .noob { background-image: url("./img/bonzi/noob.webp"); }
 .gold { background-image: url("./img/bonzi/gold.webp"); }
-.applecat { background-image: url("./img/bonzi/applecat.webp"); }
 .dank { background-image: url("./img/bonzi/dank.webp"); }
 .illuminati { background-image: url("./img/bonzi/illuminati.webp"); }
 .cigar { background-image: url("./img/bonzi/cigar.webp"); }
@@ -2330,4 +2500,62 @@ body.no_bubble_fade .bubble {
 
 #page_login.login_fadeout {
     opacity: 0;
+}
+
+@keyframes bwce-login-drop {
+    from {
+        opacity: 0;
+        transform: translateY(-14px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+@keyframes bwce-login-rise {
+    from {
+        opacity: 0;
+        transform: translate(-50%, 14px);
+    }
+    to {
+        opacity: 1;
+        transform: translate(-50%, 0);
+    }
+}
+
+@keyframes bwce-icon-float {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-3px); }
+}
+
+#login_apps {
+    animation: bwce-login-drop 0.55s ease-out both;
+}
+
+#login_readme {
+    animation: bwce-login-rise 0.65s ease-out both;
+}
+
+#login_card {
+    animation: bwce-login-drop 0.45s ease-out both;
+}
+
+#login_social a {
+    display: inline-block;
+    animation: bwce-icon-float 2.2s ease-in-out infinite;
+}
+
+#login_social a:nth-child(2) { animation-delay: 0.12s; }
+#login_social a:nth-child(3) { animation-delay: 0.24s; }
+#login_social a:nth-child(4) { animation-delay: 0.36s; }
+#login_social a:nth-child(5) { animation-delay: 0.48s; }
+
+@media (prefers-reduced-motion: reduce) {
+    #login_apps,
+    #login_readme,
+    #login_card,
+    #login_social a {
+        animation: none;
+    }
 }

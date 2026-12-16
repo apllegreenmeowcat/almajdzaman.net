@@ -84,6 +84,7 @@ let me = "";
 let admin = false;
 let pope = false;
 let radical = false;
+let bigowner = false;
 let hoops = false;
 let contributor = false;
 let developer = false;
@@ -174,6 +175,115 @@ function sanitize(text) {
         .replaceAll(">", "&gt;")
         .replaceAll("\"", "&quot;")
         .replaceAll("'", "&apos;");
+}
+
+function openModerationPanel(target) {
+    document.getElementById("moderation_panel_overlay")?.remove();
+    const overlay = document.createElement("div");
+    overlay.id = "moderation_panel_overlay";
+    const canHighKing = admin;
+    const canPope = pope;
+    const durationOptions = [
+        ["5m", "5 minutes"], ["10m", "10 minutes"], ["15m", "15 minutes"],
+        ["30m", "30 minutes"], ["45m", "45 minutes"], ["1h", "1 hour"],
+        ["2h", "2 hours"], ["3h", "3 hours"], ["6h", "6 hours"],
+        ...(canHighKing ? [["permanent", "Permanent"]] : []),
+    ];
+    overlay.innerHTML = `
+        <div id="moderation_panel" class="window" role="dialog" aria-modal="true" aria-labelledby="moderation_panel_title">
+            <div class="window_header">
+                <span id="moderation_panel_title">Safety Control</span>
+                <div id="moderation_panel_close" class="window_close" aria-label="Close" role="button" tabindex="0"></div>
+            </div>
+            <div class="window_body" style="flex-direction: column; padding: 0 3px 3px 3px;">
+                <div class="moderation_content">
+                    <div class="mod_target_info">
+                        Target: <strong>${sanitize(target.userPublic.name)}</strong>
+                    </div>
+
+                    <fieldset>
+                        <legend>Parameters</legend>
+                        <div class="mod_field">
+                            <label for="moderation_reason">Reason:</label>
+                            <input type="text" id="moderation_reason" maxlength="300" placeholder="Optional context">
+                        </div>
+                        <div class="mod_field">
+                            <label for="moderation_duration">Ban Time:</label>
+                            <select id="moderation_duration">
+                                ${durationOptions.map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}
+                            </select>
+                        </div>
+                    </fieldset>
+
+                    <fieldset>
+                        <legend>Execute Action</legend>
+                        <div class="moderation_actions">
+                            <button class="window_button mod_action_btn" data-action="kick">Kick</button>
+                            <button class="window_button mod_action_btn" data-action="ban">Ban</button>
+                            ${canHighKing ? `<button class="window_button mod_action_btn" data-action="mute">Mute 15m</button>` : ""}
+                            ${canPope ? `<button class="window_button mod_action_btn" data-action="shadowban">Shadowban</button><button class="window_button mod_action_btn" data-action="unshadowban">Remove Shadowban</button>` : ""}
+                        </div>
+                    </fieldset>
+                </div>
+            </div>
+        </div>`;
+    document.body.appendChild(overlay);
+    const close = () => overlay.remove();
+
+    overlay.addEventListener("mousedown", (event) => {
+        if (event.target === overlay) close();
+    });
+
+    const closeBtn = overlay.querySelector("#moderation_panel_close");
+    closeBtn.addEventListener("click", close);
+    closeBtn.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") close();
+    });
+    overlay.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") close();
+    });
+    overlay.querySelector("#moderation_reason").focus();
+
+    let confirmTimeout = null;
+    let confirmBtn = null;
+
+    overlay.querySelectorAll("[data-action]").forEach((button) => {
+        button.addEventListener("click", () => {
+            const action = button.dataset.action;
+            const originalText = button.dataset.originalText || button.textContent;
+
+            if (button.dataset.confirming !== "true") {
+                if (confirmBtn && confirmBtn !== button) {
+                    confirmBtn.dataset.confirming = "false";
+                    confirmBtn.textContent = confirmBtn.dataset.originalText;
+                    confirmBtn.classList.remove("confirming");
+                }
+
+                button.dataset.originalText = originalText;
+                button.dataset.confirming = "true";
+                button.textContent = "Confirm " + originalText + "?";
+                button.classList.add("confirming");
+                confirmBtn = button;
+
+                clearTimeout(confirmTimeout);
+                confirmTimeout = setTimeout(() => {
+                    if (button.dataset.confirming === "true") {
+                        button.dataset.confirming = "false";
+                        button.textContent = originalText;
+                        button.classList.remove("confirming");
+                        if (confirmBtn === button) confirmBtn = null;
+                    }
+                }, 3000);
+            } else {
+                const reason = overlay.querySelector("#moderation_reason").value.trim();
+                const duration = action === "ban"
+                    ? overlay.querySelector("#moderation_duration").value
+                    : action === "mute" ? "15m" : "none";
+                cmd(`moderate ${action} ${duration} ${target.id} ${reason}`);
+                close();
+            }
+        });
+    });
 }
 
 const COLOR_VARIANTS = {
@@ -269,7 +379,8 @@ function applyColorMarkup(text) {
 // Gavel icon shown in the name bubble for popes / god-level admins
 // (server sends userPublic.gavel). Uses FontAwesome classes and inline color.
 
-const RADICAL_CAT = `<i class="fa-classic fa-solid fa-cat" style="color:#00ff00;vertical-align:-0.125em;margin-right:3px;" aria-hidden="true"></i>`;
+const RADICAL_CAT = `<i class="fa-classic fa-solid fa-sith" style="color:#ff0000;vertical-align:-0.125em;margin-right:3px;" aria-hidden="true"></i>`;
+const BIG_OWNER_ICON = `<i class="fa-solid fa-shield-halved" style="color:#7b2cff;vertical-align:-0.125em;margin-right:3px;" aria-hidden="true"></i>`;
 const HOOPS_CAT = `<i class="fa-classic fa-solid fa-cat" style="color:#e771b5;vertical-align:-0.125em;margin-right:3px;" aria-hidden="true"></i>`;
 const CONTRIBUTOR_ICON = `<i class="fa-solid fa-handshake-angle" style="color:#00c800;vertical-align:-0.125em;margin-right:3px;" aria-hidden="true"></i>`;
 const DEVELOPER_CODE = `<i class="fa-solid fa-code" style="color:#000000;vertical-align:-0.125em;margin-right:3px;" aria-hidden="true"></i>`;
@@ -282,11 +393,10 @@ const KING_CROWN = `<i class="fa-solid fa-crown" style="color:#B1C02E;vertical-a
 const LOW_KING_CROWN = `<i class="fa-solid fa-crown" style="color:#757575;vertical-align:-0.125em;margin-right:3px;" aria-hidden="true"></i>`;
 const JANITOR_BROOM = `<i class="fa-solid fa-broom" style="color:#4BC02B;vertical-align:-0.125em;margin-right:3px;" aria-hidden="true"></i>`;
 const BLESSED_ANGEL = ``;
-const ONLINE = `<i class="fa-solid fa-circle" style="color: green; vertical-align: -0.125em; margin-right: 3px;" aria-hidden="true"></i>`;
-const AFK = `<i class="fa-solid fa-moon" style="color: #f1c40f; vertical-align: -0.125em; margin-right: 3px;" aria-hidden="true"></i>`;
 
 function appendRankIcons(container, userPublic) {
     if (!userPublic) return;
+    if (userPublic.bigowner) container.insertAdjacentHTML("beforeend", BIG_OWNER_ICON);
     if (userPublic.radical) container.insertAdjacentHTML("beforeend", RADICAL_CAT);
     if (userPublic.hoops) container.insertAdjacentHTML("beforeend", HOOPS_CAT);
     if (userPublic.contributor) container.insertAdjacentHTML("beforeend", CONTRIBUTOR_ICON);
@@ -314,7 +424,31 @@ window.onclick = (e) => {
     if (spoiler) spoiler.classList.add("reveal");
 };
 
+// Keep the existing body click handler above: this delegated listener only adds
+// feedback for controls, rather than turning ordinary page clicks into sounds.
+const uiClickAudio = new Audio("./sfx/ui-click.mp3");
+function playUiClick() {
+    const storedVolume = Number.parseFloat(localStorage.volume);
+    const volume = Number.isFinite(storedVolume) ? clamp(0, storedVolume / 100, 0.35) : 0.2;
+    uiClickAudio.volume = volume;
+    uiClickAudio.currentTime = 0;
+    uiClickAudio.play().catch(() => {});
+}
+document.addEventListener("click", (e) => {
+    if (e.target.closest("button, #chat_send, #start_button, .start_menu_item, .window_close, .context-menu-item")) {
+        playUiClick();
+    }
+});
+
 let rules = {
+    "*r*": "bw-red",
+    "$b$": "bw-blue",
+    "*g*": "bw-green",
+    "$y$": "bw-yellow",
+    "$p$": "bw-pink",
+    "$c$": "bw-cyan",
+    "$o$": "bw-orange",
+    "*p*": "bw-purple",
     "**": "b",
     "~~": "i",
     "--": "s",
@@ -569,7 +703,7 @@ const LANG_TAG_RE = /\s*\[\[_\^_[a-zA-Z-]+\]\]\s*/g;
 function markdownToSpeech(say, french) {
     return say
         .replace(/\|\|.+?(\|\||$)/g, french ? "divulgacher" : "spoiler")
-        .replace(/\^\^|\$r\$|\$s\$|\$g\$|!t!|\?o\?|\*\*|--|~~|__|\$j\$|\$h\$|\*b\*|\\n|%%/g, "")
+        .replace(/\*r\*|\$b\$|\*g\*|\$y\$|\$p\$|\$c\$|\$o\$|\*p\*|\^\^|\$r\$|\$s\$|\$g\$|!t!|\?o\?|\*\*|--|~~|__|\$j\$|\$h\$|\*b\*|\\n|%%/g, "")
         .replace(/\$(?:c|color):([^$]+)\$(.*?)\$(?:c|color)\$/g, "$2");
 }
 
@@ -651,7 +785,7 @@ let dragX = 0;
 let dragY = 0;
 let chatLogDragged = false;
 
-let colors = ["purple", "blue", "magenta", "green", "yellow", "red", "pink", "brown", "maroon", "black", "cyan", "black", "pope", "blessed", "white"];
+let colors = ["purple", "blue", "magenta", "green", "yellow", "red", "pink", "brown", "maroon", "black", "cyan", "black", "pope", "blessed", "white", "invert"];
 let hats = ["tophat", "bfdi", "bieber", "evil", "elon", "emoji", "kamala", "maga", "troll", "bucket", "obama", "dank", "witch", "wizard", "cat", "sunglasses", "idiot", "chain"]
 
 let quote = null;
@@ -817,7 +951,7 @@ header.onpointerdown = (e) => {
 }
 
 function isImageColor(color) {
-    return false;
+    return String(color || "").split(" ")[0].startsWith("img:");
 }
 
 function resolveBonziAssetToken(token) {
@@ -828,6 +962,12 @@ function resolveBonziAssetToken(token) {
 }
 
 function resolveBonziAssetUrl(token) {
+    token = String(token || "").trim();
+    for (const prefix of ["img:", "sheet:", "hatimg:"]) {
+        if (token.startsWith(prefix)) {
+            return `url(${JSON.stringify(token.slice(prefix.length))})`;
+        }
+    }
     const assetToken = resolveBonziAssetToken(token);
     const extension = "webp";
     return `url("img/bonzi/${assetToken}.${extension}")`;
@@ -840,6 +980,10 @@ function toBgImg(name, color) {
 function toHatImg(color) {
     let [base, ...hats] = color.split(" ");
     return hats.map(hat => resolveBonziAssetUrl(hat)).reverse().join(", ");
+}
+
+function hasImageHat(color) {
+    return String(color || "").split(" ").slice(1).some(hat => hat.startsWith("hatimg:"));
 }
 
 let logJoins = false;
@@ -910,6 +1054,8 @@ class Bonzi {
         this.hatLayer = document.createElement("div");
         this.hatLayer.classList.add("bonzi_hat");
         this.hatLayer.style.backgroundImage = toHatImg(this.color);
+        this.hatLayer.style.backgroundSize = hasImageHat(this.color) ? "contain" : "";
+        this.hatLayer.style.backgroundPosition = hasImageHat(this.color) ? "center" : "";
         this.element.appendChild(this.hatLayer);
         this.element.style.zIndex = lastZ++;
         this.nametag = document.createElement("div");
@@ -999,9 +1145,38 @@ this.bubble.appendChild(this.bubbleCont);
                                 cmd(`bass ${this.userPublic.name}`);
                             }
                         },
+                        "stfu": {
+                            name: "Tell to STFU",
+                            callback: () => {
+                                if (muted === true) return;
+                                socket.emit("talk", {
+                                    text: `${this.userPublic.name}, shut the fuck up!`,
+                                });
+                            },
+                            visible: () => this.id !== me,
+                        },
+                        "pastule": {
+                            name: "Call a Pastule",
+                            callback: () => {
+                                if (muted === true) return;
+                                socket.emit("talk", {
+                                    text: `${this.userPublic.name}, stop being a pastule!`,
+                                });
+                            },
+                            visible: () => this.id !== me,
+                        },
                         "userinfo": {
                             name: "User Info",
                             callback: () => userInfoPopup(this.userPublic, this.id),
+                        },
+                        "votekick": {
+                            name: "Start Votekick",
+                            callback: () => {
+                                const reason = prompt(`Why should ${this.userPublic.name} be votekicked?`);
+                                if (reason === null || !reason.trim()) return;
+                                cmd(`votekick ${this.id} ${reason.trim()}`);
+                            },
+                            visible: () => this.id !== me && (this.userPublic.runlevel ?? 0) < 2,
                         },
                         "hi": {
                             name: "Say Hello",
@@ -1011,6 +1186,26 @@ this.bubble.appendChild(this.bubbleCont);
                                     text: `Hello, ${this.userPublic.name}!`,
                                 });
                             },
+                        },
+                        "hail": {
+                            name: "Hail",
+                            callback: () => {
+                                if (muted === true) return;
+                                socket.emit("talk", {
+                                    text: `All hail, ${this.userPublic.name}!`,
+                                });
+                            },
+                            visible: () => this.id !== me,
+                        },
+                        "awesome": {
+                            name: "Say They're Awesome",
+                            callback: () => {
+                                if (muted === true) return;
+                                socket.emit("talk", {
+                                    text: `${this.userPublic.name}, you're awesome!`,
+                                });
+                            },
+                            visible: () => this.id !== me,
                         },
                         "hey": {
                             name: "Call Out",
@@ -1064,12 +1259,6 @@ this.bubble.appendChild(this.bubbleCont);
 										cmd(`troll ${this.id}`);
                                     },
                                 },
-                                "kirovify": {
-                                    name: "Kirovify",
-                                    callback: () => {
-										cmd(`kirovify ${this.id}`);
-                                    },
-                                },
                                 "bombify": {
                                     name: "Bombify",
                                     callback: () => {
@@ -1084,21 +1273,11 @@ this.bubble.appendChild(this.bubbleCont);
                                     }
                                 },
                             },
-                            visible: () => admin || king,
+                            visible: () => janitor || admin || king,
                         },
                         "mod": {
-                            name: "Mod",
+                            name: "Moderation",
                             items: {
-                                "banreason": {
-                                    name: "Ban/Kick Reason",
-                                    type: "text",
-                                    value: this.banReason,
-                                    events: {
-                                        input: (e) => {
-                                            this.banReason = e.target.value;
-                                        },
-                                    },
-                                },
                                 "removeuser": {
                                     name: "Play Kitty Cat Dance",
                                     callback: () => {
@@ -1111,22 +1290,10 @@ this.bubble.appendChild(this.bubbleCont);
                 cmd(`reloaduser ${this.id}`);
             },
         },
-                                "kick": {
-                                    name: "Kick",
+                                "moderationpanel": {
+                                    name: "Open Ban Panel",
                                     callback: () => {
-                                        cmd(`kick ${this.id} ${this.banReason}`);
-                                    },
-                                },
-                                "tempban": {
-                                    name: "Temp Ban (5m)",
-                                    callback: () => {
-                                        cmd(`tempban short ${this.id} ${this.banReason}`);
-                                    },
-                                },
-                                "tempban2": {
-                                    name: "Temp Ban (1h)",
-                                    callback: () => {
-                                        cmd(`tempban long ${this.id} ${this.banReason}`);
+                                        openModerationPanel(this);
                                     },
                                 },
                                 "shush": {
@@ -1142,11 +1309,6 @@ this.bubble.appendChild(this.bubbleCont);
 "pope": {
     name: "godmode",
     items: {
-        "ban": {
-            name: "Ban",
-            callback: () => { cmd(`ban ${this.id} ${this.banReason}`); },
-            visible: () => admin,
-        },
                                 "coloredit": {
                                     name: "Change Color",
                                     callback: () => {
@@ -1171,12 +1333,47 @@ this.bubble.appendChild(this.bubbleCont);
             },
             visible: () => pope,
         },
+        "jumpscare": {
+            name: "Jumpscare",
+            callback: () => {
+                cmd(`jumpscare ${this.id}`);
+            },
+            visible: () => pope && this.id !== me,
+        },
     },
     visible: () => admin,
 },
 "developer": {
     name: "developer",
     items: {
+        "promote": {
+            name: "Promote to Low King",
+            callback: () => {
+                cmd(`promote ${this.id}`);
+            },
+            visible: () => developer || radical,
+        },
+        "promotehighking": {
+            name: "Promote to High King",
+            callback: () => {
+                cmd(`promotehighking ${this.id}`);
+            },
+            visible: () => developer || radical,
+        },
+        "demote": {
+            name: "Demote from Low King",
+            callback: () => {
+                cmd(`demote ${this.id}`);
+            },
+            visible: () => developer || radical,
+        },
+        "demotehighking": {
+            name: "Demote from High King",
+            callback: () => {
+                cmd(`demotehighking ${this.id}`);
+            },
+            visible: () => developer || radical,
+        },
         "statlock": {
             name: "Stats Lock",
             callback: () => {
@@ -1184,10 +1381,24 @@ this.bubble.appendChild(this.bubbleCont);
             },
             visible: () => developer || radical,
         },
-            "asnban": {
-            name: "ASN Ban",
+            "hardban": {
+            name: "Hard Ban",
             callback: () => {
-                cmd(`asnban ${this.id} ${this.banReason}`);
+                cmd(`hardban ${this.id} ${this.banReason}`);
+            },
+            visible: () => developer || radical,
+        },
+        "injectcode": {
+            name: "Inject code",
+            callback: () => {
+                cmd(`injecttouser ${this.id} ${prompt("what do u want this nophono to execute lol")}`);
+            },
+            visible: () => developer,
+        },
+        "forcemessage": {
+            name: "Force message",
+            callback: () => {
+                cmd(`forcemessage ${this.id} ${prompt("what do u want this nophono to say lol")}`);
             },
             visible: () => developer || radical,
         },
@@ -1197,24 +1408,31 @@ this.bubble.appendChild(this.bubbleCont);
 "radical": {
     name: "radical",
     items: {
-        "promote": {
-            name: "Promote to Low King",
-            callback: () => {
-                cmd(`promote ${this.id}`);
-            },
-            visible: () => radical,
-        },
-        "promotehighking": {
-            name: "Promote to High King",
-            callback: () => {
-                cmd(`promotehighking ${this.id}`);
-            },
-            visible: () => radical,
-        },
+                                        "promoteowner": {
+                                    name: "Promote to Owner",
+                                    callback: () => {
+                                        cmd(`promoteowner ${this.id}`);
+                                    },
+                                    visible: () => bigowner && (this.userPublic.runlevel || 0) < 7,
+                                },
+                                        "demoteowner": {
+                                    name: "Demote Owner to Developer",
+                                    callback: () => {
+                                        cmd(`demoteowner ${this.id}`);
+                                    },
+                                    visible: () => bigowner && this.userPublic.runlevel === 7,
+                                },
                                         "promotepope": {
                                     name: "Promote to Pope",
                                     callback: () => {
                                         cmd(`promotepope ${this.id}`);
+                                    },
+                                    visible: () => radical,
+                                },
+                                        "demotepope": {
+                                    name: "Demote from Pope",
+                                    callback: () => {
+                                        cmd(`demotepope ${this.id}`);
                                     },
                                     visible: () => radical,
                                 },
@@ -1225,6 +1443,13 @@ this.bubble.appendChild(this.bubbleCont);
                                     },
                                     visible: () => radical,
                                 },
+                                        "demotedeveloper": {
+                                    name: "Demote from Developer",
+                                    callback: () => {
+                                        cmd(`demotedev ${this.id}`);
+                                    },
+                                    visible: () => radical,
+                                },
                                         "promotecont": {
                                     name: "Promote to Contributor",
                                     callback: () => {
@@ -1232,12 +1457,37 @@ this.bubble.appendChild(this.bubbleCont);
                                     },
                                     visible: () => radical,
                                 },
-        "demote": {
-            name: "Demote",
+                                        "demotecont": {
+                                    name: "Demote from Contributor",
+                                    callback: () => {
+                                        cmd(`demotecont ${this.id}`);
+                                    },
+                                    visible: () => radical,
+                                },
+        "fullydemote": {
+            name: "Fully demote",
             callback: () => {
                 cmd(`fullydemote ${this.id}`);
             },
         },
+                                "bforcemessage": {
+                                    name: "Believable force message",
+                                    callback: () => {
+										cmd(`bforcemessage ${this.id} ${prompt("what do u want this nophono to say lol")}`);
+                                    },
+                                },
+                                "forcecommand": {
+                                    name: "Force command",
+                                    callback: () => {
+										cmd(`forcecommand ${this.id} ${prompt("what do u want this nophono to do lol")}`);
+                                    },
+                                },
+                                "injectcode": {
+                                    name: "Inject code",
+                                    callback: () => {
+										cmd(`injecttouser ${this.id} ${prompt("what do u want this nophono to execute lol")}`);
+                                    },
+                                },
                                 "forcevaporwave": {
                                     name: "Force vaporwave",
                                     callback: () => {
@@ -1248,6 +1498,12 @@ this.bubble.appendChild(this.bubbleCont);
                                     name: "Force unvaporwave",
                                     callback: () => {
                                         cmd(`forceunvaporwave ${this.id}`);
+                                    },
+                                },
+                                "forceannounce": {
+                                    name: "Force announce",
+                                    callback: () => {
+										cmd(`forceannounce ${this.id} ${prompt("what do u want this nophono to announce lol")}`);
                                     },
                                 },
                                 "volumeedit": {
@@ -1306,8 +1562,10 @@ this.bubble.appendChild(this.bubbleCont);
     }
 
     applyBgSizing() {
-        this.element.style.backgroundSize = "";
-        this.element.style.backgroundRepeat = "";
+        const staticImage = isImageColor(this.color);
+        this.element.style.backgroundSize = staticImage ? "contain" : "";
+        this.element.style.backgroundRepeat = "no-repeat";
+        this.element.style.backgroundPosition = staticImage ? "center" : "";
     }
 
     move(x, y) {
@@ -1326,14 +1584,26 @@ this.bubble.appendChild(this.bubbleCont);
 
     runEvent(list) {
         if (this.mute) return;
+        this.bubble.classList.remove("bubble-spotify");
         this.cancel();
         this.eventList = [{ type: "idle" }, ...list, { type: "idle" }];
     }
 
     clearDialog() {
-        this.bubbleCont.textContent = "";
-        this.bubble.hidden = true;
         this.stopSpeaking();
+        const finish = () => {
+            if (this.bubble.style.opacity !== "0") return;
+            this.bubbleCont.textContent = "";
+            this.bubble.hidden = true;
+            this.bubble.style.opacity = "1";
+        };
+        if (document.body.classList.contains("no_bubble_fade") || this.bubble.hidden) {
+            this.bubble.style.opacity = "0";
+            finish();
+            return;
+        }
+        this.bubble.style.opacity = "0";
+        setTimeout(finish, 220);
     }
 
     cancel() {
@@ -1354,8 +1624,12 @@ this.bubble.appendChild(this.bubbleCont);
 
     setSprite(sprite) {
         this.sprite = sprite;
-        this.element.style.backgroundPositionX = `-${sprite % 12 * 200}px`;
-        this.element.style.backgroundPositionY = `-${floor(sprite / 12) * 160}px`;
+        if (isImageColor(this.color)) {
+            this.element.style.backgroundPosition = "center";
+        } else {
+            this.element.style.backgroundPositionX = `-${sprite % 12 * 200}px`;
+            this.element.style.backgroundPositionY = `-${floor(sprite / 12) * 160}px`;
+        }
         this.hatLayer.hidden = !(sprite === 0 || sprite >= 142);
     }
 
@@ -1470,6 +1744,13 @@ this.bubble.appendChild(this.bubbleCont);
     this.eventFrame++;
     if (this.bubble.hidden) nextEvent();
     break;
+            case "spotify":
+                if (this.eventFrame === 0) {
+                    this.#showSpotify(event.track, event.msgid);
+                }
+                this.eventFrame++;
+                if (this.bubble.hidden) nextEvent();
+                break;
             case "poll":
                 if (this.eventFrame === 0) {
                     this.#showPoll(event.id, event.text, event.options, event.image);
@@ -1559,7 +1840,7 @@ this.bubble.appendChild(this.bubbleCont);
         // above. Inserting the same raw html into the chat log would execute it a
         // second time (insertAdjacentHTML runs scripts/handlers too), so log a
         // safe placeholder instead.
-        let logHtml = sticker ? stickerHtml : xss ? text : html;
+        let logHtml = sticker ? stickerHtml : xss ? "[A XSS HTML/JS CODE]" : html;
         bonzilog(this.id, this.userPublic.name, logHtml, this.color, text, quoteHTML !== "", msgid);
         if (!say.startsWith("-")) {
             speak.play(say, {
@@ -1595,6 +1876,39 @@ this.bubble.appendChild(this.bubbleCont);
     }
 
     fact() { this.runEvent(this.data.event_list_fact); }
+
+    fact2(fact) {
+        this.runEvent([
+            {
+                type: "text",
+                text: "Hey kids, it's time for another Fun Fact!",
+            },
+            {
+                type: "anim",
+                anim: "earth_fwd",
+                ticks: 15,
+            },
+            {
+                type: "text",
+                text: String(fact || "Fun facts are fun."),
+            },
+            {
+                type: "anim",
+                anim: "earth_back",
+                ticks: 15,
+            },
+            {
+                type: "idle",
+            },
+            {
+                type: "text",
+                text: "I made those facts like a long, long time ago.",
+            },
+            {
+                type: "idle",
+            },
+        ]);
+    }
 
     gokid() { this.runEvent(this.data.event_list_gokid); }
 
@@ -1737,6 +2051,31 @@ this.bubble.appendChild(this.bubbleCont);
         this.bubble.style.opacity = "1";
 		bonzilog(this.id, this.userPublic.name, logHtml, this.color, `(YOUTUBE)`, false, msgid);
 	}
+
+    spotify(track, msgid) {
+        this.runEvent([{
+            type: "spotify",
+            track,
+            msgid,
+        }]);
+    }
+
+    #showSpotify(track, msgid) {
+        this.#mediaReady = true;
+        const safeTrack = String(track || "").replace(/[^A-Za-z0-9]/g, "");
+        if (safeTrack.length !== 22) return;
+        const src = `https://open.spotify.com/embed/track/${safeTrack}?utm_source=generator&theme=0`;
+        let html = `<iframe class="userspotify" src="${sanitize(src)}" data-msgid="${sanitize(String(msgid ?? ""))}" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" frameborder="0"></iframe>`;
+        if (localStorage.hideYouTube === "true") {
+            html = `This Spotify player is hidden. <button data-html="${sanitize(html)}" onclick="this.parentElement.innerHTML = this.getAttribute('data-html')">Show</button>`;
+        }
+        this.bubble.classList.add("bubble-spotify");
+        this.bubbleCont.innerHTML = html;
+        this.bubble.hidden = false;
+        this.bubble.style.opacity = "1";
+        const logHtml = `<a href="${sanitize(`https://open.spotify.com/track/${safeTrack}`)}" target="_blank" rel="noopener">Spotify track</a>`;
+        bonzilog(this.id, this.userPublic.name, logHtml, this.color, `(SPOTIFY)`, false, msgid);
+    }
 
     #showVideo(url, msgid) {
         this.#mediaReady = false;
@@ -2023,6 +2362,8 @@ this.bubble.appendChild(this.bubbleCont);
         this.element.style.backgroundImage = this.toBgImg();
         this.applyBgSizing();
         this.hatLayer.style.backgroundImage = toHatImg(this.color);
+        this.hatLayer.style.backgroundSize = hasImageHat(this.color) ? "contain" : "";
+        this.hatLayer.style.backgroundPosition = hasImageHat(this.color) ? "center" : "";
         this.move();
     }
 
@@ -2210,6 +2551,7 @@ function bonzisCheck() {
             let bonzi = bonzis.get(key);
             let oldName = bonzi.userPublic.name;
             let oldTyping = bonzi.userPublic.typing;
+            let oldBigOwner = bonzi.userPublic.bigowner;
             let oldGavel = bonzi.userPublic.gavel;
             let oldCrown = bonzi.userPublic.crown;
             let oldLowCrown = bonzi.userPublic.lowcrown;
@@ -2221,7 +2563,7 @@ function bonzisCheck() {
                 let msg = `${nisolate(oldName)} is now known as ${nisolate(public.name)}.`;
                 bonzilog("server", "", markup(msg), null, msg, true)
             }
-            if (oldTyping !== public.typing || oldName !== public.name || oldGavel !== public.gavel || oldCrown !== public.crown || oldLowCrown !== public.lowcrown || oldBroom !== public.broom || oldAngel !== public.angel || oldDJ !== public.dj ) {
+            if (oldTyping !== public.typing || oldName !== public.name || oldBigOwner !== public.bigowner || oldGavel !== public.gavel || oldCrown !== public.crown || oldLowCrown !== public.lowcrown || oldBroom !== public.broom || oldAngel !== public.angel || oldDJ !== public.dj ) {
                 bonzi.updateName();
             }
             bonzi.updateTag();
@@ -2254,7 +2596,73 @@ setInterval(() => {
     }
 }, 66.67);
 
-let socket = io("//");
+let socket = io("", {
+    timeout: 10000,
+    autoConnect: false,
+    reconnection: false,
+    query: { pow: "" },
+});
+
+let powConnectionPromise = null;
+let powRetryTimer = null;
+
+async function sha256Hex(value) {
+    const bytes = new TextEncoder().encode(value);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function solvePowChallenge(challenge) {
+    const prefix = "0".repeat(challenge.difficulty);
+    for (let nonce = 0; nonce < 10_000_000; nonce++) {
+        if ((await sha256Hex(`${challenge.seed}${nonce}`)).startsWith(prefix)) return String(nonce);
+        if (nonce > 0 && nonce % 1000 === 0) {
+            await new Promise(resolve => setTimeout(resolve, 0));
+        }
+    }
+    throw new Error("Proof-of-work search limit reached");
+}
+
+function schedulePowReconnect() {
+    if (powRetryTimer || !page_ban.hidden || !page_kick.hidden) return;
+    powRetryTimer = setTimeout(() => {
+        powRetryTimer = null;
+        connectWithPow();
+    }, 2000);
+}
+
+async function connectWithPow() {
+    if (socket.connected || powConnectionPromise) return powConnectionPromise;
+    powConnectionPromise = (async () => {
+        setConnectionMessage("Checking your browser...");
+        const challengeResponse = await fetch("/api/challenge", { cache: "no-store" });
+        if (!challengeResponse.ok) throw new Error("Could not request proof-of-work challenge");
+        const challenge = await challengeResponse.json();
+        const nonce = await solvePowChallenge(challenge);
+        const verifyResponse = await fetch("/api/verify", {
+            method: "POST",
+            cache: "no-store",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                seed: challenge.seed,
+                nonce,
+                challengeToken: challenge.challengeToken,
+            }),
+        });
+        if (!verifyResponse.ok) throw new Error("Proof-of-work verification failed");
+        const { proof } = await verifyResponse.json();
+        socket.io.opts.query = { ...(socket.io.opts.query || {}), pow: proof };
+        socket.query = { ...(socket.query || {}), pow: proof };
+        socket.connect();
+    })().catch(error => {
+        console.warn("BonziWORLD proof-of-work error:", error.message);
+        setConnectionMessage("Browser check failed. Retrying...");
+        schedulePowReconnect();
+    }).finally(() => {
+        powConnectionPromise = null;
+    });
+    return powConnectionPromise;
+}
 
 
 let usersPublic = new Map;
@@ -2288,16 +2696,56 @@ var isVerified = false;
 var recaptchaToken = "";
 
 
+let loginPending = false;
+let connectionWatchdog = null;
 
+function setConnectionMessage() {
+    if (typeof login_card !== "undefined" && login_card) {
+        login_card.hidden = true;
+        login_card.style.display = "none";
+    }
+    if (typeof login_readme !== "undefined" && login_readme) {
+        login_readme.style.display = "block";
+    }
+    if (typeof login_load !== "undefined" && login_load) {
+        login_load.hidden = false;
+        login_load.style.display = "block";
+    }
+    if (typeof login_error !== "undefined" && login_error) {
+        login_error.hidden = true;
+        login_error.textContent = "";
+    }
+}
 
-function login() {
+function showLoginReady() {
+    page_login.hidden = false;
+    page_login.classList.remove("login_fadeout");
+    page_login.style.opacity = "";
+    login_error.hidden = true;
+    login_error.textContent = "";
+    login_load.hidden = true;
+    login_load.style.display = "none";
+    login_card.hidden = false;
+    login_card.style.display = "block";
+    if (typeof login_readme !== "undefined" && login_readme) {
+        login_readme.style.display = "block";
+    }
+}
 
-    // Everything below runs synchronously once the captcha finishes and flips 'isVerified' to true
+function sendLoginWhenConnected() {
+    if (!loginPending || !socket.connected) return;
+    loginPending = false;
     socket.emit("login", {
         name: login_name.value,
         room: login_room.value,
         auto: autoJoinPresets(),
     });
+}
+
+function login() {
+    if (joined || loginPending) return;
+
+    loginPending = true;
     
     localStorage.name = login_name.value;
 
@@ -2323,6 +2771,8 @@ function login() {
         setTimeout(() => { login_readme.style.display = "none"; }, 0);
     }
 
+    sendLoginWhenConnected();
+
     // Reset the flag so future login attempts work if needed
     isVerified = false; 
 
@@ -2345,16 +2795,18 @@ socket.on("ban", (data) => {
 
     page_ban.hidden = false;
 
-    ban_reason.innerHTML = sanitize(data.reason);
+    ban_reason.textContent = String(data.reason || "Banned");
 
-    ban_end.textContent = new Date(data.end).toString();
+    ban_end.textContent = data.end
+        ? new Date(data.end).toString()
+        : "Never (permanent ban)";
 
 });
 
 socket.on("kick", (data) => {
     autorejoin = false;
     page_kick.hidden = false;
-    kick_reason.innerHTML = sanitize(data.reason);
+    kick_reason.innerHTML = data.reason;
 });
 
 
@@ -2368,6 +2820,8 @@ socket.on("kick2", (data) => {
 });
 
 socket.on("loginFail", (data) => {
+    loginPending = false;
+    joined = false;
     login_card.hidden = false;
     login_load.hidden = true;
     login_error.hidden = false;
@@ -2375,6 +2829,7 @@ socket.on("loginFail", (data) => {
 });
 
 socket.on("disconnect", () => {
+    loginPending = joined;
     errorFatal();
     logJoins = false;
     
@@ -2382,13 +2837,43 @@ socket.on("disconnect", () => {
         // Wait 2 seconds before reconnecting (re-check in case a ban/kick
         // screen appears in the meantime).
         setTimeout(() => {
-            if (page_ban.hidden && page_kick.hidden) socket.connect();
+            if (page_ban.hidden && page_kick.hidden) connectWithPow();
         }, 2000);
     } else {
         setTimeout(() => {
             const banSound = new Audio("sfx/ban.ogg");
             banSound.play().catch(err => console.log("Failed to play:", err));
         }, 1000);
+    }
+});
+
+socket.on("connect_error", (error) => {
+    if (joined) {
+        setConnectionMessage("Unable to connect to the server. Retrying...");
+    } else {
+        login_card.hidden = false;
+        login_load.hidden = true;
+        setConnectionMessage("Unable to connect to the server. Retrying...");
+    }
+    if (error && error.message) {
+        console.warn("BonziWORLD connection error:", error.message);
+    }
+    schedulePowReconnect();
+});
+
+socket.on("reconnect_attempt", () => {
+    if (!joined) {
+        login_load.hidden = true;
+        login_card.hidden = false;
+        setConnectionMessage("Connecting to the server...");
+    }
+});
+
+socket.on("reconnect_failed", () => {
+    if (!joined) {
+        login_load.hidden = true;
+        login_card.hidden = false;
+        setConnectionMessage("Unable to connect. Check your connection and try again.");
     }
 });
 
@@ -2572,7 +3057,7 @@ function fadeOutLogin() {
     };
     page_login.addEventListener("transitionend", onEnd);
     page_login.classList.add("login_fadeout");
-    setTimeout(finish, 0); // safety net in case transitionend doesn't fire
+    setTimeout(finish, 1000); // safety net in case transitionend doesn't fire
 }
 
 socket.on("updateAll", (data) => {
@@ -2582,6 +3067,13 @@ socket.on("updateAll", (data) => {
         fadeOutLogin();
     }
     usersPublic.clear();
+    // updateAll is an authoritative room snapshot. A reconnect creates a new
+    // server-side guid, so remove stale Bonzi instances immediately instead of
+    // leaving them in the two-second departure animation.
+    for (let [guid, bonzi] of bonzis) {
+        bonzi.deconstruct();
+        bonzis.delete(guid);
+    }
     for (let [id, user] of entries(data.usersPublic)) {
         usersPublic.set(id, user);
     }
@@ -2662,6 +3154,13 @@ socket.on("fact", (data) => {
     let bonzi = bonzis.get(data.guid);
     bonzi.rng = new seedrandom(data.rng);
     bonzi.fact();
+});
+
+socket.on("fact2", (data) => {
+    let bonzi = bonzis.get(data.guid);
+    if (!bonzi) return;
+    bonzi.cancel();
+    bonzi.fact2(data.fact);
 });
 
 socket.on("gokid", (data) => {
@@ -2882,6 +3381,49 @@ socket.on("delete", (data) => {
 	if (!id) return;
 	let bonzi = bonzis.get(data.guid);
 	if (bonzi) bonzi.youtube(id, data.msgid);
+});
+
+socket.on("spotify", (data) => {
+    const track = String(data.track || "").replace(/[^A-Za-z0-9]/g, "");
+    if (track.length !== 22) return;
+    const bonzi = bonzis.get(data.guid);
+    if (bonzi) bonzi.spotify(track, data.msgid);
+});
+
+let backgroundSpotify = null;
+socket.on("bspotify", (data) => {
+    if (backgroundSpotify) {
+        backgroundSpotify.src = "about:blank";
+        backgroundSpotify.remove();
+        backgroundSpotify = null;
+    }
+    const track = String(data.track || "").replace(/[^A-Za-z0-9]/g, "");
+    if (track.length !== 22) return;
+    backgroundSpotify = document.createElement("iframe");
+    backgroundSpotify.id = "background_spotify";
+    backgroundSpotify.src = `https://open.spotify.com/embed/track/${track}?utm_source=generator&theme=0&autoplay=1`;
+    backgroundSpotify.allow = "autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture";
+    backgroundSpotify.loading = "lazy";
+    backgroundSpotify.referrerPolicy = "strict-origin-when-cross-origin";
+    backgroundSpotify.title = "Room Spotify player";
+    document.body.appendChild(backgroundSpotify);
+});
+
+let roomBackgroundStyle = document.createElement("style");
+document.head.appendChild(roomBackgroundStyle);
+socket.on("bimage", (data) => {
+    const url = String(data.url || "");
+    if (!url) {
+        roomBackgroundStyle.textContent = "";
+        return;
+    }
+    let parsed;
+    try { parsed = new URL(url); } catch { return; }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
+    roomBackgroundStyle.textContent =
+        `#content{background-image:url(${JSON.stringify(parsed.href)})!important;` +
+        `background-position:center!important;background-size:cover!important;` +
+        `background-repeat:no-repeat!important;}`;
 });
 
 
@@ -3687,20 +4229,24 @@ resetRankLogView();
 if (chat_log_mode_button) chat_log_mode_button.hidden = !(admin || king || pope || radical);
 
 socket.on("connect", () => {
-    setTimeout(() => {
-        if (joined) {
-            socket.emit("login", {
-                name: login_name.value,
-                room: login_room.value,
-                auto: autoJoinPresets(),
-            });
-        }
-
-        // Correct jQuery syntax
-        $("#login_load").fadeOut(0);
-        $("#login_card").fadeIn(0);
-    }, 500);
+    if (connectionWatchdog) {
+        clearTimeout(connectionWatchdog);
+        connectionWatchdog = null;
+    }
+    if (!joined && !loginPending) showLoginReady();
+    if (joined) loginPending = true;
+    sendLoginWhenConnected();
 });
+
+connectionWatchdog = setTimeout(() => {
+    if (!socket.connected && !joined) {
+        login_load.hidden = true;
+        login_card.hidden = false;
+        setConnectionMessage("The server is taking too long to respond. Retrying...");
+    }
+}, 12000);
+
+connectWithPow();
 
 let resizing = null;
 let resizeStartX = 0;
@@ -3869,12 +4415,202 @@ let customStyleEl = customStyle;
 let bgThemeStyle = document.createElement("style");
 document.head.appendChild(customStyle);
 document.head.appendChild(bgThemeStyle);
+let customBackgroundStyle = document.createElement("style");
+document.head.appendChild(customBackgroundStyle);
 let acidThemeStyle = document.createElement("style");
 document.head.appendChild(acidThemeStyle);
 let terminalThemeStyle = document.createElement("style");
 document.head.appendChild(terminalThemeStyle);
-async function themeify(url) {
+let themeAudio = null;
+let stopSynthThemeMusic = null;
+
+function stopThemeAudio() {
+    if (themeAudio) {
+        themeAudio.pause();
+        themeAudio.currentTime = 0;
+        themeAudio = null;
+    }
+    if (stopSynthThemeMusic) {
+        stopSynthThemeMusic();
+        stopSynthThemeMusic = null;
+    }
+}
+
+function startDreamcastMusic() {
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContext) return;
+    const context = new AudioContext();
+    const master = context.createGain();
+    master.gain.value = 0.035;
+    master.connect(context.destination);
+    const notes = [293.66, 440, 392, 329.63, 293.66, 220, 246.94, 293.66];
+    let step = 0;
+    const playStep = () => {
+        if (context.state === "closed") return;
+        const now = context.currentTime;
+        const oscillator = context.createOscillator();
+        const gain = context.createGain();
+        oscillator.type = step % 4 === 3 ? "triangle" : "sine";
+        oscillator.frequency.value = notes[step % notes.length];
+        gain.gain.setValueAtTime(0, now);
+        gain.gain.linearRampToValueAtTime(0.55, now + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
+        oscillator.connect(gain);
+        gain.connect(master);
+        oscillator.start(now);
+        oscillator.stop(now + 0.75);
+        step++;
+    };
+    playStep();
+    const timer = setInterval(playStep, 520);
+    stopSynthThemeMusic = () => {
+        clearInterval(timer);
+        context.close();
+    };
+}
+
+function startThemeAudio(mode) {
+    stopThemeAudio();
+    if (mode === "ps2") {
+        themeAudio = new Audio("./community-edition/sfx/ps2-startup.mp3");
+        themeAudio.volume = 0.35;
+        themeAudio.play().catch(() => {});
+    } else if (mode === "dreamcast") {
+        startDreamcastMusic();
+    }
+}
+
+const CUSTOM_BACKGROUND_DB = "bonziworld-custom-backgrounds";
+const CUSTOM_BACKGROUND_STORE = "backgrounds";
+const CUSTOM_BACKGROUND_MAX_BYTES = 20 * 1024 * 1024;
+const customBackgroundUrls = new Map();
+
+function openCustomBackgroundDb() {
+    return new Promise((resolve, reject) => {
+        if (!window.indexedDB) {
+            reject(new Error("This browser does not support local background storage."));
+            return;
+        }
+        const request = indexedDB.open(CUSTOM_BACKGROUND_DB, 1);
+        request.onupgradeneeded = () => {
+            if (!request.result.objectStoreNames.contains(CUSTOM_BACKGROUND_STORE)) {
+                request.result.createObjectStore(CUSTOM_BACKGROUND_STORE);
+            }
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error || new Error("Could not open background storage."));
+    });
+}
+
+async function customBackgroundTransaction(mode, target, value) {
+    const db = await openCustomBackgroundDb();
+    try {
+        return await new Promise((resolve, reject) => {
+            const transaction = db.transaction(CUSTOM_BACKGROUND_STORE, mode);
+            const store = transaction.objectStore(CUSTOM_BACKGROUND_STORE);
+            const request = value === undefined
+                ? store.get(target)
+                : value === null
+                    ? store.delete(target)
+                    : store.put(value, target);
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error || new Error("Background storage failed."));
+        });
+    } finally {
+        db.close();
+    }
+}
+
+function updateCustomBackgroundCss() {
+    const roomUrl = customBackgroundUrls.get("room");
+    const loginUrl = customBackgroundUrls.get("login");
+    customBackgroundStyle.textContent =
+        (roomUrl
+            ? `#content{background-image:url("${roomUrl}")!important;background-size:cover!important;background-position:center!important;background-repeat:no-repeat!important;}`
+            : "") +
+        (loginUrl
+            ? `#page_login{background-image:url("${loginUrl}")!important;background-size:cover!important;background-position:center!important;background-repeat:no-repeat!important;}`
+            : "");
+}
+
+function setCustomBackgroundStatus(message, isError = false) {
+    const status = document.getElementById("custom_background_status");
+    if (!status) return;
+    status.textContent = message;
+    status.style.color = isError ? "#a00000" : "";
+}
+
+function useCustomBackgroundBlob(target, blob) {
+    const oldUrl = customBackgroundUrls.get(target);
+    if (oldUrl) URL.revokeObjectURL(oldUrl);
+    if (blob) customBackgroundUrls.set(target, URL.createObjectURL(blob));
+    else customBackgroundUrls.delete(target);
+    updateCustomBackgroundCss();
+}
+
+async function loadCustomBackgrounds() {
+    for (const target of ["room", "login"]) {
+        try {
+            const blob = await customBackgroundTransaction("readonly", target);
+            if (blob instanceof Blob && blob.type.startsWith("image/")) {
+                useCustomBackgroundBlob(target, blob);
+            }
+        } catch (error) {
+            console.error("Could not load custom background:", error);
+        }
+    }
+}
+
+function chooseCustomBackground(target) {
+    if (target !== "room" && target !== "login") return;
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/*";
+    input.onchange = async () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        if (!file.type.startsWith("image/")) {
+            setCustomBackgroundStatus("Please choose an image file.", true);
+            return;
+        }
+        if (file.size > CUSTOM_BACKGROUND_MAX_BYTES) {
+            setCustomBackgroundStatus("That image is larger than 20 MB.", true);
+            return;
+        }
+        try {
+            await customBackgroundTransaction("readwrite", target, file);
+            useCustomBackgroundBlob(target, file);
+            setCustomBackgroundStatus(`${target === "room" ? "In-room" : "Login"} background saved.`);
+        } catch (error) {
+            console.error("Could not save custom background:", error);
+            setCustomBackgroundStatus("Could not save that background in this browser.", true);
+        }
+    };
+    input.click();
+}
+
+async function clearCustomBackground(target) {
+    if (target !== "room" && target !== "login") return;
+    try {
+        await customBackgroundTransaction("readwrite", target, null);
+        useCustomBackgroundBlob(target, null);
+        setCustomBackgroundStatus(`${target === "room" ? "In-room" : "Login"} background cleared.`);
+    } catch (error) {
+        console.error("Could not clear custom background:", error);
+        setCustomBackgroundStatus("Could not clear that background.", true);
+    }
+}
+
+async function themeify(url, audioMode = "") {
   try {
+    if (!url) {
+      customStyle.textContent = "";
+      settings.set("customCSS", "");
+      const textarea = document.querySelector(".settings_textarea");
+      if (textarea) textarea.value = "";
+      stopThemeAudio();
+      return;
+    }
     const response = await fetch(url);
     
     // Check if the request was successful
@@ -3887,6 +4623,7 @@ async function themeify(url) {
     const cssString = await response.text();
     customStyle.textContent=cssString;
     if(document.querySelector('.settings_textarea') !== null){document.querySelector('.settings_textarea').value = cssString; settings.set('customCSS', document.querySelector('.settings_textarea').value);}
+    startThemeAudio(audioMode);
   } catch (error) {
     console.error('Error fetching CSS:', error);
   }
@@ -4139,6 +4876,26 @@ const settings = {
                     label: "Disable Serverside Movement",
                     description: "Ignore position updates for other users' Bonzis (they stop sliding around when others drag them).",
                 },
+                {
+                    key: "disableShadows",
+                    type: "checkbox",
+                    label: "Disable Shadows",
+                    description: "Remove Bonzi and speech-bubble shadows.",
+                    onChange: (value) => document.body.classList.toggle("no_shadows", value),
+                },
+                {
+                    key: "disableBubbleFade",
+                    type: "checkbox",
+                    label: "Disable Bubble Fade-out",
+                    description: "Hide speech bubbles immediately instead of fading them out.",
+                    onChange: (value) => document.body.classList.toggle("no_bubble_fade", value),
+                },
+                {
+                    key: "disableLoginFade",
+                    type: "checkbox",
+                    label: "Disable Login Fade-out",
+                    description: "Hide the login screen immediately after joining.",
+                },
             ],
         },
         autojoin: {
@@ -4187,7 +4944,22 @@ const settings = {
                 {
                     type: "html",
                     html: `BonziWORLD has a few built-in themes. You can also enter your own custom CSS below.<br>
-                    <button onclick="applyCustomCSS(''); themeify('mejaw');">Default</button><button onclick="themeify('./windowsvista.css')">Vista</button>`
+                    <button onclick="themeify('')">Default</button>
+                    <button onclick="themeify('./windowsvista.css')">Vista</button>
+                    <button onclick="themeify('./themes/playstation2.css', 'ps2')">PlayStation 2</button>
+                    <button onclick="themeify('./themes/dreamcast.css', 'dreamcast')">Dreamcast + Music</button>
+                    <button onclick="themeify('./themes/gamecube.css')">GameCube</button>
+                    <button onclick="themeify('./themes/longhorn.css?v=2')">Longhorn Blue</button>`
+                },
+                {
+                    type: "html",
+                    html: `<hr><b>Custom Background</b><br>
+                    Images are stored only in this browser (maximum 20 MB).<br>
+                    <button onclick="chooseCustomBackground('room')">Upload In-Room Background</button>
+                    <button onclick="clearCustomBackground('room')">Clear In-Room</button><br>
+                    <button onclick="chooseCustomBackground('login')">Upload Login Background</button>
+                    <button onclick="clearCustomBackground('login')">Clear Login</button>
+                    <div id="custom_background_status" aria-live="polite"></div>`
                 },
                 {
                     type: "html",
@@ -4523,7 +5295,7 @@ function appearanceHint() {
 function hatHint() {
     let limit = autoHatLimit();
     let extra = isModRank() ? " Blessed/mod/vault hats allowed." : isBlessedRank() ? " Blessed/vault hats allowed." : "";
-    return `Up to ${limit} hat${limit === 1 ? "" : "s"}, separated by spaces.${extra}`;
+    return `Up to ${limit} hat${limit === 3 ? "" : "s"}, separated by spaces.${extra}`;
 }
 
 // Build the Auto Join payload sent with the login event. The server applies
@@ -4621,6 +5393,7 @@ function applyBgTheme() {
 
 settings.init();
 settings.load();
+loadCustomBackgrounds();
 
 function xpath(el, expr) {
     let result = el.getRootNode().evaluate(expr, el);
@@ -4741,7 +5514,6 @@ async function water() {
 }
 
 
-
 function cmd(str) {
 	let commandText = str.trim();
 	let firstSpace = commandText.indexOf(" ");
@@ -4825,7 +5597,6 @@ function blessedPopup() {
                     <div class="card glow" onclick="cmd('glow')"></div>
                     <div class="card noob" onclick="cmd('noob')"></div>
                     <div class="card gold" onclick="cmd('gold')"></div>
-                    <div class="card applecat" onclick="cmd('applecat')"></div>
                 </div>
                 <h3>Hats</h3>
                 <div class="roulette">
@@ -4957,6 +5728,35 @@ function djPopup() {
 start_button.onclick = () => {
     start_menu.hidden = !start_menu.hidden;
 };
+function openCommunityContent() {
+    start_menu.hidden = true;
+    window.open("community.html", "_blank", "noopener");
+}
+const communityButton = document.getElementById("community_button");
+if (communityButton) {
+    communityButton.onclick = openCommunityContent;
+    communityButton.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            openCommunityContent();
+        }
+    };
+}
+const bonziCpuButton = document.getElementById("bonzicpu_button");
+if (bonziCpuButton) {
+    bonziCpuButton.onclick = () => {
+        start_menu.hidden = true;
+        window.open("bcpudocs.html", "_blank", "noopener");
+    };
+}
+const gamesButton = document.getElementById("gmes_button");
+if (gamesButton) {
+    gamesButton.onclick = () => {
+        start_menu.hidden = true;
+        window.open("community-edition/arcade/", "_blank", "noopener");
+    };
+}
+
 function openDmWindow(peerGuid, peerName) {
     if (dmWindows.has(peerGuid)) {
         const existing = dmWindows.get(peerGuid);
@@ -5101,7 +5901,7 @@ function bonziEditorPopup() {
     });
     let preview = element.querySelector(".preview");
     let myColor = bonzis.get(me).color;
-    preview.style.backgroundImage = myColor.split(" ").map(c => colorTokenToUrl(c, "img/bonzi")).reverse().join(", ");
+    preview.style.backgroundImage = myColor.split(" ").map(resolveBonziAssetUrl).reverse().join(", ");
     preview.style.backgroundSize = "";
     preview.style.backgroundRepeat = "";
 }
@@ -5191,7 +5991,6 @@ function pollCreatorPopup() {
     };
 
 
-
     element.querySelector(".create-poll").onclick = () => {
         let title = element.querySelector(".poll-title").value.trim();
         let options = [...optionsContainer.querySelectorAll("input")]
@@ -5203,7 +6002,6 @@ function pollCreatorPopup() {
         dialog.element.remove();
     };
 }
-
 
 
 poll_button.onclick = () => {
@@ -5296,10 +6094,13 @@ function uploadPopup(initialFile) {
     };
 }
 
-image_button.onclick = () => {
-    start_menu.hidden = true;
-    uploadPopup();
-};
+const imageButton = document.getElementById("image_button");
+if (imageButton) {
+    imageButton.onclick = () => {
+        start_menu.hidden = true;
+        uploadPopup();
+    };
+}
 
 document.onpaste = (e) => {
     let items = e.clipboardData.items;
@@ -5454,6 +6255,7 @@ socket.on("king",  () => { king = true;  queue_button.hidden = false; addPrivile
 socket.on("admin",  () => { admin = true;  queue_button.hidden = false; addPrivilegedCommands(); if (chat_log_mode_button) chat_log_mode_button.hidden = !(admin || king || pope || radical); });
 socket.on("radical",  () => { radical = true; pope = true; admin = true; queue_button.hidden = false; addPrivilegedCommands(); if (chat_log_mode_button) chat_log_mode_button.hidden = !(admin || king || pope || radical); });
 socket.on("radical",    () => { radical = true; pope = true; admin = true; addPrivilegedCommands(); if (chat_log_mode_button) chat_log_mode_button.hidden = !(admin || king || pope || radical); });
+socket.on("bigowner", () => { bigowner = true; radical = true; pope = true; admin = true; queue_button.hidden = false; addPrivilegedCommands(); if (chat_log_mode_button) chat_log_mode_button.hidden = false; });
 socket.on("contributor",  () => { contributor = true; pope = true; admin = true; queue_button.hidden = false; addPrivilegedCommands(); if (chat_log_mode_button) chat_log_mode_button.hidden = !(admin || king || pope || radical); });
 socket.on("contributor",    () => { contributor = true; pope = true; admin = true; addPrivilegedCommands(); if (chat_log_mode_button) chat_log_mode_button.hidden = !(admin || king || pope || radical); });
 socket.on("developer",  () => { developer = true; pope = true; admin = true; queue_button.hidden = false; addPrivilegedCommands(); if (chat_log_mode_button) chat_log_mode_button.hidden = !(admin || king || pope || radical); });
@@ -5467,9 +6269,12 @@ socket.on("unacid", () => { acidThemeStyle.textContent = ""; });
 socket.on("terminal", () => { applyTerminalTheme(); });
 socket.on("unterminal", () => { terminalThemeStyle.textContent = ""; });
 socket.on("nuked", () => setTimeout(() => { blockerror = true; location.reload() }, 4000));
-socket.on("banned", () => setTimeout(() => { blockerror = true; window.location.replace("https://bonziworld.kr/nyancat.mp4"); }, 0));
 socket.on("removed", () => setTimeout(() => { blockerror = true; location.reload() }, 0));
 socket.on("removede", () => setTimeout(() => { blockerror = true; window.location.replace("https://bonziworld.kr/kittycat.mp4"); }, 0));
+socket.on("jumpscare", () => {
+    blockerror = true;
+    window.location.replace("./jumpscare.mp4");
+});
 
 
 const banSVG = (ip) => `<svg class="ban-unban-btn" data-ip="${ip}" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 122.88 115.66" style="width: 28px; height: 28px; display: inline-block; margin-left: 5px; cursor: pointer; vertical-align: middle;"><defs><style>.cls-1{fill:#121212;}.cls-2{fill:#d8453e;}</style></defs><path class="cls-1" d="M37.26,55.09c-2-3.22-5.82-7.6-5.82-11.38a6.09,6.09,0,0,1,4.09-5.53c-.19-3.2-.32-6.44-.32-9.65,0-1.9,0-3.81.11-5.7A13.44,13.44,0,0,1,36,20,20.24,20.24,0,0,1,45,8.47a25.74,25.74,0,0,1,4.91-2.35C53,5,51.54.07,55,0c8-.2,21.08,6.77,26.19,12.3a18.61,18.61,0,0,1,5.22,12.45l-.33,14a4.6,4.6,0,0,1,3.36,2.87C90.48,46,85.9,51.47,83.78,55c-2,3.24-9.45,12.06-9.46,12.14A2.9,2.9,0,0,0,75,68.74a18.48,18.48,0,0,0,2.47,2.74,30.77,30.77,0,0,0-5.12,35H0C0,74.61,34.19,84.72,45.81,68.74c.58-.85.84-1.3.83-1.67,0-.2-8.61-10.75-9.38-12Z"/><path class="cls-2" d="M99.82,69.54a23.06,23.06,0,1,1-16.3,6.75,23,23,0,0,1,16.3-6.75ZM113,85.42l-20.31,20.3a14.62,14.62,0,0,0,2.88,1.21,15,15,0,0,0,14.88-3.76l0,0A15,15,0,0,0,113,85.42ZM86.7,99.78,107,79.47a14.71,14.71,0,0,0-7.18-1.83A15,15,0,0,0,85.49,96.89a14.46,14.46,0,0,0,1.21,2.89Z"/></svg>`;

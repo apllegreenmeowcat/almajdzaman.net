@@ -129,7 +129,8 @@ window.BonziData = {
 			"pink",
 			"gray",
 			"orange",
-			"white"
+			"white",
+			"invert"
 		],
 		blessed: [
 			"angel",
